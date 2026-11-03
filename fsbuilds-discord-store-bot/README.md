@@ -23,8 +23,9 @@ the exact code that powers each piece.
 - **Server-side checkout sessions** — each Buy button creates a FastSpring
   Sessions API checkout on the server (product, buyer, and order tags), then
   shows it as an embedded checkout. Nothing editable rides in the URL.
-- **One-time account connect** — players authorize once with Discord OAuth so the
-  bot can give FastSpring their verified email (the Sessions API requires a buyer).
+- **One-time account connect** — FastSpring needs a purchaser before it creates a
+  checkout. This reference uses Discord OAuth for that. See
+  [Identifying the buyer](#identifying-the-buyer) for other approaches.
 - **Purchase confirmation + identity linking** — a FastSpring webhook confirms
   purchases, DMs the buyer, and maps the Discord user to their FastSpring account.
 
@@ -65,6 +66,39 @@ Your server  POST /webhook  ◄────────────────�
 **Client (Discord) → your backend (Node/Express) → FastSpring.** The bot never
 handles payment — FastSpring does. The bot surfaces products, hands off to a
 FastSpring checkout, and listens for the result.
+
+---
+
+## Identifying the buyer
+
+Any Discord storefront built on FastSpring's Sessions API has to answer two
+questions before it creates a checkout:
+
+1. **Who is paying?** FastSpring requires a purchaser on every session: an
+   existing FastSpring `accountId`, or a contact with an email.
+2. **Who receives the purchase?** Whatever IDs your fulfillment relies on can
+   travel with the order as **order tags**. Tags set on a server-created session
+   can't be edited by the buyer.
+
+How you answer these depends on what your game already has. This reference uses
+**Discord OAuth** because it needs nothing beyond Discord and FastSpring. The
+player authorizes once, the bot uses their verified email as the purchaser, and
+the order is tagged with their Discord ID.
+
+Other approaches that fit different setups:
+
+- **Ask for a game identifier.** Show a short step before checkout where the
+  player enters their player ID or username. Then check it against your own
+  systems before creating the session.
+- **Link accounts from your game.** If players already sign in to your game,
+  they can connect Discord there. Your systems then know which player is buying.
+- **Create the session in your own backend.** The bot asks your backend for a
+  checkout. Your backend sets the purchaser and the order tags your fulfillment
+  expects. This keeps FastSpring API credentials off the bot.
+
+These can be combined, and none of them is required. In this reference, the
+purchaser and tags are set in `src/web/routes/checkout.js`, which calls
+`createCheckout()` in `src/fastspring/sessions.js`. Start there to adapt it.
 
 ---
 
@@ -426,16 +460,23 @@ if (discordUserId && fsAccountId) {
 
 ---
 
-## Before production
+## What this reference doesn't cover
 
-- **Webhook idempotency** — FastSpring may deliver the same event more than once.
-  Dedupe on `event.id` before granting anything (flagged with a `// TODO` in the
-  webhook handler; the link upsert is already idempotent).
-- **Real fulfillment** — replace the grant-item `// TODO` in the webhook handler
-  with a call to your game's grant API. Today it confirms + DMs but doesn't
-  deliver goods.
-- **Global command rollout** — commands register to one guild for fast dev
-  iteration; switch to application-wide registration for a public rollout.
+This is a reference build that intentionally uses only Discord and FastSpring,
+so you can run the full purchase flow without any other infrastructure. It shows
+the Discord purchase experience. It isn't a production service.
+
+To go live, you'll need your own backend for the parts that depend on your game
+and your security requirements, including:
+
+- **Entitlements and fulfillment** — granting purchased items to the right player
+  account. See [Identifying the buyer](#identifying-the-buyer).
+- **Credentials and customer data** — where your FastSpring API credentials live
+  and how player data is stored.
+- **Reliability and abuse protection** — webhook handling, deduplication and rate
+  limiting.
+- **Command rollout** — registering commands globally rather than to one test
+  server.
 
 ---
 
