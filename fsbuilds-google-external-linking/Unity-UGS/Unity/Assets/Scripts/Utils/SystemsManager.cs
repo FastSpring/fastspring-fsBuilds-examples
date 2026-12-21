@@ -6,8 +6,6 @@ namespace Utils
 {
     public class SystemsManager : Singleton<SystemsManager>
     {
-        [SerializeField] private List<MonoBehaviour> systemComponents;
-
         private readonly List<ISystem> _registered = new();
         
         protected override void Awake()

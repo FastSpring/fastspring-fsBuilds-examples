@@ -17,6 +17,8 @@ public class PostBuildPatch : IPostprocessBuildWithReport
         string pathToBuiltProject = report.summary.outputPath;
         UnityEngine.Debug.Log($"📦 PostBuildPatch: Processing build at {pathToBuiltProject}");
 
+        ConfigureExportComplianceExemption(pathToBuiltProject);
+
         // Expected paths
         string librariesDir = Path.Combine(pathToBuiltProject, "Libraries");
         string simDylibPath = Path.Combine(librariesDir, "libiPhone-lib.dylib");
@@ -98,7 +100,7 @@ public class PostBuildPatch : IPostprocessBuildWithReport
         UnityEngine.Debug.Log("🚀 PostBuildPatch finished successfully.");
     }
 
-    // EU (+ Japan, best-effort) member states Apple currently requires listed
+    // EU member states Apple currently requires listed
     // in SKExternalPurchaseCustomLinkRegions — alpha-2, lowercase, per
     // Apple's own examples (their sample shows "de", "fr"). This is the
     // *legacy* EU entitlement path (com.apple.developer.storekit.external-
@@ -111,17 +113,18 @@ public class PostBuildPatch : IPostprocessBuildWithReport
     // entitlement instead, swap the boolean key below for the new one; the
     // region list and Info.plist key stay the same either way.
     //
-    // Japan is included best-effort per the user's ask, but
-    // docs/apple-external-purchase-compliance.md flags an open question
-    // (#4) about whether Japan's disclosure sheet needs a developer-built
-    // UI now or can wait for Apple's promised system sheet — confirm before
-    // actually shipping to the Japan storefront.
+    // This list is also written into the entitlement's allowed-regions array
+    // below, and it has to match what Apple granted this account exactly —
+    // the provisioning profile is generated from the grant, and Xcode rejects
+    // a build whose entitlements file lists regions the profile doesn't.
+    // The grant is currently the EU addendum only, so Japan ("jp") and
+    // Brazil ("br") are deliberately left out; add them here only after
+    // Apple grants those storefronts to this account.
     private static readonly string[] ExternalPurchaseCustomLinkRegions =
     {
         "at", "be", "bg", "hr", "cy", "cz", "dk", "ee", "fi", "fr", "de", "gr",
         "hu", "ie", "it", "lv", "lt", "lu", "mt", "nl", "pl", "pt", "ro", "sk",
-        "si", "es", "se",
-        "jp"
+        "si", "es", "se"
     };
 
     // Writes the entitlement + Info.plist configuration Apple's External
@@ -147,6 +150,22 @@ public class PostBuildPatch : IPostprocessBuildWithReport
                 entitlements.ReadFromFile(entitlementsFullPath);
             }
             entitlements.root.SetBoolean("com.apple.developer.storekit.external-purchase-link", true);
+
+            // Rewritten from scratch every build, like the Info.plist array
+            // below — Xcode's "+ Capability" UI also writes this key (with
+            // its own default region list, which included regions Apple
+            // never granted), and a stale copy of that would otherwise
+            // survive here and fail the profile match.
+            const string allowedRegionsKey = "com.apple.developer.storekit.custom-purchase-link.allowed-regions";
+            if (entitlements.root.values.ContainsKey(allowedRegionsKey))
+            {
+                entitlements.root.values.Remove(allowedRegionsKey);
+            }
+            var allowedRegions = entitlements.root.CreateArray(allowedRegionsKey);
+            foreach (var region in ExternalPurchaseCustomLinkRegions)
+            {
+                allowedRegions.AddString(region);
+            }
 
             var entitlementsDir = Path.GetDirectoryName(entitlementsFullPath);
             if (!string.IsNullOrEmpty(entitlementsDir))
@@ -195,6 +214,32 @@ public class PostBuildPatch : IPostprocessBuildWithReport
         }
     }
 
+    // The app itself implements no encryption of its own — it only makes
+    // standard HTTPS calls (via UnityWebRequest, backed by the OS's own TLS
+    // stack), which is exempt from export compliance documentation. The
+    // FastSpring secure-payload encryption (AES-128-ECB + RSA-PKCS1) lives
+    // entirely in the Node backend (Unity-UGS/Backend/app/utils/crypto.ts),
+    // not in this app binary, so it doesn't count here. Setting this false
+    // lets App Store Connect skip its per-upload compliance questionnaire
+    // instead of asking every time. If this app's client code ever grows
+    // its own crypto (not just calling a backend that does), revisit this.
+    private static void ConfigureExportComplianceExemption(string pathToBuiltProject)
+    {
+        try
+        {
+            var infoPlistPath = Path.Combine(pathToBuiltProject, "Info.plist");
+            var infoPlist = new PlistDocument();
+            infoPlist.ReadFromFile(infoPlistPath);
+            infoPlist.root.SetBoolean("ITSAppUsesNonExemptEncryption", false);
+            infoPlist.WriteToFile(infoPlistPath);
+            UnityEngine.Debug.Log("✅ Set ITSAppUsesNonExemptEncryption=false in Info.plist (app uses only exempt HTTPS, no custom encryption).");
+        }
+        catch (System.Exception e)
+        {
+            UnityEngine.Debug.LogError($"❌ Failed to set ITSAppUsesNonExemptEncryption: {e.Message}");
+        }
+    }
+
     private static void RunCommand(string cmd, string args)
     {
         try
@@ -211,16 +256,19 @@ public class PostBuildPatch : IPostprocessBuildWithReport
 
             using (var p = Process.Start(psi))
             {
+                // Read before waiting: a tool that prints more than a pipe holds blocks
+                // until someone reads, and WaitForExit first would then never return.
+                var errorTask = p.StandardError.ReadToEndAsync();
+                string output = p.StandardOutput.ReadToEnd();
                 p.WaitForExit();
+
                 if (p.ExitCode != 0)
                 {
-                    UnityEngine.Debug.LogWarning($"⚠️ Command {cmd} {args} failed:\n{p.StandardError.ReadToEnd()}");
+                    UnityEngine.Debug.LogWarning($"⚠️ Command {cmd} {args} failed:\n{errorTask.Result}");
                 }
-                else
+                else if (!string.IsNullOrEmpty(output))
                 {
-                    string output = p.StandardOutput.ReadToEnd();
-                    if (!string.IsNullOrEmpty(output))
-                        UnityEngine.Debug.Log(output);
+                    UnityEngine.Debug.Log(output);
                 }
             }
         }

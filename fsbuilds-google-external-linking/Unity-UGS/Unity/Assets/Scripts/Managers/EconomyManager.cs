@@ -19,36 +19,25 @@ namespace Managers
 
         public int GetBalance() => lastKnownBalance;
 
-public async Task<int> GetCurrencyBalance(string currencyId)
-{
-    try
-    {
-        var balances = await Unity.Services.Economy.EconomyService.Instance.PlayerBalances.GetBalancesAsync();
-        foreach (var balance in balances.Balances)
+        public async Task<int> GetCurrencyBalance(string id)
         {
-            if (balance.CurrencyId == currencyId)
-                return (int)balance.Balance;
+            try
+            {
+                var balances = await Unity.Services.Economy.EconomyService.Instance.PlayerBalances.GetBalancesAsync();
+                foreach (var balance in balances.Balances)
+                {
+                    if (balance.CurrencyId == id)
+                        return (int)balance.Balance;
+                }
+
+                return 0;
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogError($"[EconomyManager] Failed to fetch {id} balance: {ex.Message}");
+                return 0;
+            }
         }
-        return 0;
-    }
-    catch (System.Exception ex)
-    {
-        Debug.LogError($"[EconomyManager] Failed to fetch {currencyId} balance: {ex.Message}");
-        return 0;
-    }
-}
-
-        public void AddBalance(int amount)
-{
-    lastKnownBalance += amount;
-    economyUpdateEvent.Raise(lastKnownBalance);
-}
-
-public void DeductBalance(int amount)
-{
-    lastKnownBalance = Mathf.Max(0, lastKnownBalance - amount);
-    economyUpdateEvent.Raise(lastKnownBalance);
-}
 
         public void Initialize()
         {
@@ -128,12 +117,9 @@ public void DeductBalance(int amount)
         }
 
         // Returns true once the balance has actually changed from what it was
-        // when this was called, false if timeoutMs elapses first. Must be a
-        // strict inequality: >= was the original bug here — it's true on the
-        // very first poll whenever the balance simply hasn't decreased (the
-        // overwhelmingly common case, since a purchase only ever adds), so
-        // this was reporting "balance changed" before the coin grant had
-        // necessarily landed at all.
+        // when this was called, false if timeoutMs elapses first. The test is a
+        // strict inequality: a purchase only ever adds, so ">=" would be true on
+        // the first poll, before the grant had landed.
         public async Task<bool> PollUntilBalanceChangesAsync(int timeoutMs = 8000)
         {
             var startingBalance = lastKnownBalance;

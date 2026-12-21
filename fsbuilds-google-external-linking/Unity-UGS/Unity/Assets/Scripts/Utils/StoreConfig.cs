@@ -5,7 +5,7 @@ namespace Utils
     [CreateAssetMenu(fileName = "StoreConfig", menuName = "Store/StoreConfig")]
     public class StoreConfig : ScriptableObject
     {
-        private const string DefaultBackendBaseUrl = "https://eggblastgooglesteering-production.up.railway.app";
+        private const string DefaultBackendBaseUrl = "http://localhost:8080";
 
         [Tooltip("Base URL of the game backend, no trailing slash. Also hosts the web store.")]
         [SerializeField]
@@ -30,7 +30,7 @@ namespace Utils
 
         /// <summary>
         /// Backend base URL for scripts that have no serialized reference to the config
-        /// (DeepLinkHandler, gameplay). Falls back to the default when no config has been
+        /// (the purchase code, gameplay). Falls back to the default when no config has been
         /// activated yet, e.g. when GameplayScene is opened directly in the Editor.
         /// </summary>
         public static string BackendBaseUrl =>

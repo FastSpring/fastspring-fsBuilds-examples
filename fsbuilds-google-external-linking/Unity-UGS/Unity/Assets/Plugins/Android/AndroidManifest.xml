@@ -43,8 +43,11 @@
              exported, or any other app on the device could target it with
              an arbitrary extra_url and have it render in this app's own
              WebView with JS and the Payment Request API enabled. -->
+        <!-- configChanges: without it a rotation or window resize recreates the
+             activity and reloads the checkout URL, losing a half-entered payment. -->
         <activity android:name="com.ollieinteractive.store.WebViewActivity"
                   android:exported="false"
+                  android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
                   android:theme="@android:style/Theme.NoTitleBar.Fullscreen"/>
     </application>
 </manifest>

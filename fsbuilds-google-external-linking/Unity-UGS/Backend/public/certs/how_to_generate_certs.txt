@@ -1,0 +1,11 @@
+# Generate your own key pair. Never commit the private key.
+#
+# The publiccert.pem in this folder is the public certificate for the shared FastSpring
+# test store this demo points at. A store has one certificate for the whole store, so do
+# not replace it there. Use your own store and your own key pair.
+
+# 1. Private key. Keep it on your backend (the PEM_PRIVATE_KEY variable).
+openssl genrsa -out privatekey.pem 2048
+
+# 2. Public certificate. Upload it to FastSpring under Developer Tools > Store Builder Library.
+openssl req -new -x509 -key privatekey.pem -out publiccert.pem -days 3650 -subj "/CN=fastspring"

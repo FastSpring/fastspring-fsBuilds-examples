@@ -10,7 +10,7 @@ public class HPBarDisplay : MonoBehaviour
     public void SetHP(int current, int max)
     {
         if (slider != null)
-            slider.value = (float)current / max;
+            slider.value = max > 0 ? (float)current / max : 0f;
 
         if (hpText != null)
             hpText.text = $"{current}/{max}";

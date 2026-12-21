@@ -11,7 +11,7 @@ namespace Providers
 
         public void OpenStore(string url)
         {
-            Debug.Log("[SafariWebViewController] Opening " + url);
+            Debug.Log("[SafariWebViewController] Opening the checkout.");
             OpenSafariCheckout(url);
         }
     }

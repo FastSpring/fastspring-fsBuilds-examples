@@ -1,162 +1,143 @@
+using System;
 using System.Threading.Tasks;
 using UnityEngine;
 using Utils;
 
 namespace Managers
 {
+    /// <summary>
+    /// Owns the app's Google Play Billing: one <see cref="PurchaseFlow"/> for each way
+    /// a Buy tap can go, and the lifecycle they share (creating the clients, draining
+    /// their Java callbacks onto the main thread every frame, shutting them down).
+    ///
+    /// Which flow a player gets is decided by their Google Play country, in
+    /// ShoppingManager (see StoreRegion for the table). The flows themselves live in
+    /// Managers/Billing, and each one ends the same two ways: the FastSpring checkout
+    /// opens in the app, or a Google Play purchase is verified, granted and consumed.
+    /// Nothing is remembered about either. The FastSpring webhook reports sales and
+    /// refunds to Google.
+    ///
+    /// A flow whose client fails to initialize only costs that one path: it is
+    /// replaced by a flow that logs why and does nothing, and the others carry on.
+    /// </summary>
     public class GoogleBillingManager : Singleton<GoogleBillingManager>
     {
-#if UNITY_ANDROID && !UNITY_EDITOR
-        UnityEngine.Purchasing.GoogleBilling.Models.ExternalBillingProgramClient _billingClient;
-        private bool _isConnected;
-        // Tracks a StartConnection call that's still outstanding (neither
-        // callback has fired yet). Shared across callers so a second call
-        // to EnsureConnectedAsync — whether truly concurrent, or a retry
-        // right after a timeout while the first attempt might still resolve
-        // late — awaits this same pending connection instead of invoking
-        // StartConnection a second time while one is already in flight.
-        private TaskCompletionSource<bool> _pendingConnect;
+        /// <summary>The native Google Play Buy: Google Play Billing with no program enabled.</summary>
+        internal PurchaseFlow Native { get; private set; }
+
+        /// <summary>User choice billing (Ireland here): Google Play beside FastSpring on Google's choice screen.</summary>
+        internal PurchaseFlow UserChoice { get; private set; }
+
+        /// <summary>Billing Choice (UK, Australia, Japan): Google's choice screen, Google Play beside FastSpring.</summary>
+        internal PurchaseFlow BillingChoice { get; private set; }
+
+        /// <summary>External Content Links (US): Google's information dialog, then the FastSpring checkout.</summary>
+        internal PurchaseFlow ContentLinks { get; private set; }
+
+        /// <summary>Alternative billing without user choice (the EEA except Ireland here): Google's information screen, then the FastSpring checkout, with no Google Play option.</summary>
+        internal PurchaseFlow AlternativeBillingOnly { get; private set; }
+
+        PurchaseFlow[] m_Flows = Array.Empty<PurchaseFlow>();
 
         protected override void Awake()
         {
             base.Awake();
-            _billingClient = new UnityEngine.Purchasing.GoogleBilling.Models.ExternalBillingProgramClient();
+
+            // A duplicate was just destroyed by the base class; it must not open
+            // billing connections of its own.
+            if (Instance != this) return;
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+            Native = CreateFlow("Google Play Billing", "the store country can't be read, so the shop stays on native only",
+                () => new NativePlayFlow());
+            UserChoice = CreateFlow("User choice billing", "the choice screen is unavailable this session",
+                () => new UserChoiceFlow());
+            // On Billing Library 8.3.0 this constructor threw on every launch (see
+            // mainTemplate.gradle for why it needs 9.1+).
+            BillingChoice = CreateFlow("Billing Choice", "Billing Choice is unavailable this session",
+                () => new BillingChoiceFlow(Native));
+            ContentLinks = CreateFlow("External Content Links", "the US web checkout is unavailable this session",
+                () => new ContentLinksFlow(Native));
+            AlternativeBillingOnly = CreateFlow("Alternative billing only", "that country's checkout is unavailable this session",
+                () => new AlternativeBillingOnlyFlow(Native));
+#else
+            // No Google Play here (the Editor, iOS), so every Google program is off
+            // and the web checkout opens directly, to let the shop be tried.
+            const string reason = "Google Play Billing only runs on an Android device.";
+            Native = new UnavailableFlow(reason);
+            UserChoice = new UnavailableFlow(reason);
+            BillingChoice = new UnavailableFlow(reason);
+#if UNITY_IOS && !UNITY_EDITOR
+            // iOS: Apple's External Purchase Link flow, or native IAP until Apple grants
+            // the entitlement (see AppleExternalPurchaseFlow).
+            ContentLinks = new AppleExternalPurchaseFlow();
+#else
+            ContentLinks = new DirectCheckoutFlow();
+#endif
+            AlternativeBillingOnly = new DirectCheckoutFlow();
+#endif
+
+            m_Flows = new[] { Native, UserChoice, BillingChoice, ContentLinks, AlternativeBillingOnly };
+        }
+
+        // Java calls the billing clients back on a binder thread, and they queue
+        // those callbacks for the main thread rather than running them directly.
+        // This is what drains the queues.
+        void Update()
+        {
+            for (var i = 0; i < m_Flows.Length; i++)
+            {
+                m_Flows[i].PumpMainThreadCallbacks();
+            }
         }
 
         protected override void OnDestroy()
         {
             base.OnDestroy();
-            _billingClient?.EndConnection();
+
+            foreach (var flow in m_Flows)
+            {
+                // One flow failing to shut down must not leave the others connected.
+                try
+                {
+                    flow.Dispose();
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e);
+                }
+            }
         }
-
-        // StartConnection/EndConnection are meant to be paired once per
-        // client lifetime, not re-invoked on every purchase attempt —
-        // calling StartConnection again while a connection is already open
-        // is undocumented/unsupported usage that can leak service bindings.
-        // Connect once and reuse; onDisconnected clears the flag so a later
-        // call reconnects instead of assuming a dead connection is still
-        // good.
-        //
-        // Also guards against a hang: onConnected/onDisconnected are the
-        // only way this ever completes, so if Play Billing's service never
-        // calls back (killed process, ANR, a buggy OEM billing service),
-        // the whole purchase flow used to wait forever with no feedback.
-        //
-        // The timeout path is deliberately NOT the same as giving up on the
-        // connection attempt itself — there is no API to cancel a native
-        // StartConnection call, so it can still resolve late. _pendingConnect
-        // stays set across a timeout (only cleared by the callbacks
-        // themselves) specifically so a caller that retries right after a
-        // timeout joins the same still-outstanding attempt instead of
-        // calling StartConnection a second time while the first is unresolved
-        // — that overlap is exactly the "unsupported usage" warned about
-        // above.
-        private async Task<bool> EnsureConnectedAsync(int timeoutMs = 10000)
-        {
-            if (_isConnected) return true;
-
-            if (_pendingConnect == null)
-            {
-                var taskCompletion = new TaskCompletionSource<bool>();
-                _pendingConnect = taskCompletion;
-                _billingClient.StartConnection(
-                    onConnected: () =>
-                    {
-                        _isConnected = true;
-                        _pendingConnect = null;
-                        taskCompletion.TrySetResult(true);
-                    },
-                    onDisconnected: (_) =>
-                    {
-                        _isConnected = false;
-                        _pendingConnect = null;
-                        taskCompletion.TrySetResult(false);
-                    }
-                );
-            }
-
-            // Captured locally: a callback firing while we're awaiting could
-            // null out the field, but the Task this method is already
-            // waiting on is unaffected either way.
-            var pending = _pendingConnect;
-            if (pending == null)
-            {
-                // A callback already resolved synchronously before this line.
-                return _isConnected;
-            }
-
-            var finished = await Task.WhenAny(pending.Task, Task.Delay(timeoutMs));
-            if (finished != pending.Task)
-            {
-                Debug.LogWarning("[GoogleBillingManager] Timed out waiting for Play Billing to connect.");
-                return false;
-            }
-
-            return await pending.Task;
-        }
-#endif
 
         /// <summary>
-        /// Follows Google's External Content Links integration guide exactly:
-        /// 1. Connect to Google Play Billing
-        /// 2. Check user eligibility (isBillingProgramAvailableAsync)
-        /// 3. Generate external transaction token (createBillingProgramReportingDetailsAsync)
-        /// 4. Call launchExternalLink with CALLER_WILL_LAUNCH_LINK so Google shows
-        ///    its information dialog — required for program compliance
-        /// 5. Return token to caller only if all steps succeed
-        /// If any step fails or returns BillingUnavailable, returns null and
-        /// ShoppingManager opens the store without a token.
+        /// The country Google Play considers this player to be in (ISO-3166-1 alpha2,
+        /// e.g. "US", "GB"), or null if Google can't be reached. This is the store
+        /// location that StoreRegion turns into what the shop shows. It asks Google
+        /// Play directly and doesn't touch any billing program. Google notes the value
+        /// "can change and should not be cached", so callers ask again rather than
+        /// keep it.
         /// </summary>
-        public async Task<string> GetExternalTransactionToken(string storeUrl)
+        public Task<string> GetPlayCountryAsync()
         {
 #if UNITY_ANDROID && !UNITY_EDITOR
-            // Step 1: Connect
-            var connected = await EnsureConnectedAsync();
-            if (!connected)
-            {
-                Debug.LogWarning("[GoogleBillingManager] Failed to connect to Google Play Billing.");
-                return null;
-            }
-
-            // Step 2: Check eligibility
-            var availabilityResponse = await _billingClient.IsBillingProgramAvailableAsync();
-            if (availabilityResponse != UnityEngine.Purchasing.Models.GoogleBillingResponseCode.Ok)
-            {
-                Debug.LogWarning($"[GoogleBillingManager] External content links not available. Response: {availabilityResponse}");
-                return null;
-            }
-
-            // Step 3: Generate token — must be done immediately before linking out
-            var reportingDetails = await _billingClient.CreateBillingProgramReportingDetailsAsync();
-            if (reportingDetails.responseCode != UnityEngine.Purchasing.Models.GoogleBillingResponseCode.Ok)
-            {
-                Debug.LogError($"[GoogleBillingManager] Failed to create reporting details. Response: {reportingDetails.responseCode}");
-                return null;
-            }
-
-            var token = reportingDetails.externalTransactionToken;
-            Debug.Log($"[GoogleBillingManager] Token generated: {token}");
-
-            // Step 4: Call launchExternalLink with CALLER_WILL_LAUNCH_LINK
-            // This triggers Google's required information dialog before we open the URL
-            var launchResponse = await _billingClient.LaunchExternalLink(
-                storeUrl,
-                UnityEngine.Purchasing.GoogleBilling.Models.LinkType.LINK_TO_DIGITAL_CONTENT_OFFER,
-                UnityEngine.Purchasing.GoogleBilling.Models.LaunchMode.CALLER_WILL_LAUNCH_LINK
-            );
-
-            if (launchResponse != UnityEngine.Purchasing.Models.GoogleBillingResponseCode.Ok)
-            {
-                Debug.LogWarning($"[GoogleBillingManager] LaunchExternalLink failed. Response: {launchResponse}");
-                return null;
-            }
-
-            // Step 5: Google's dialog was shown — caller may now open the URL
-            return token;
-#else
-            await Task.CompletedTask;
-            return null;
+            if (Native is NativePlayFlow native) return native.GetPlayCountryAsync();
 #endif
+            return Task.FromResult<string>(null);
         }
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+        static PurchaseFlow CreateFlow(string name, string consequence, Func<PurchaseFlow> create)
+        {
+            try
+            {
+                return create();
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"[GoogleBillingManager] {name} failed to initialize — {consequence}. The other purchase paths are unaffected. {e}");
+                return new UnavailableFlow($"{name} isn't available this session (see the startup error above).");
+            }
+        }
+#endif
     }
 }

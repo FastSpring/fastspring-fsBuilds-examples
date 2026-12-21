@@ -32,13 +32,13 @@ namespace Utils
 
         public void RaiseClick()
         {
-            if (_clickBlocked || clickEvent is null)
+            if (_clickBlocked || clickEvent == null)
             {
-                button.interactable = false;
+                if (button != null) button.interactable = false;
                 return;
             }
 
-            if (button is not null) button.interactable = true;
+            if (button != null) button.interactable = true;
             _clickBlocked = true;
             clickEvent.Raise(GetPayload());
 
@@ -60,7 +60,7 @@ namespace Utils
         private void ResetClick()
         {
             _clickBlocked = false;
-            if (button is not null) button.interactable = true;
+            if (button != null) button.interactable = true;
         }
     }
 }

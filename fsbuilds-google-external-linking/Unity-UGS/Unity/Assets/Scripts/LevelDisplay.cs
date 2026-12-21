@@ -11,7 +11,15 @@ public class LevelDisplay : MonoBehaviour
 
     private async void OnEnable()
     {
-        await RefreshDisplay();
+        // async void: nothing awaits this, so an exception here would otherwise be lost.
+        try
+        {
+            await RefreshDisplay();
+        }
+        catch (System.Exception e)
+        {
+            Debug.LogError($"[LevelDisplay] Refresh failed: {e.Message}");
+        }
     }
 
     public async System.Threading.Tasks.Task RefreshDisplay()
@@ -26,6 +34,9 @@ public class LevelDisplay : MonoBehaviour
 
         var level = await Managers.EconomyManager.Instance.GetCurrencyBalance("PLAYER_LEVEL");
         var xp = await Managers.EconomyManager.Instance.GetCurrencyBalance("XP");
+
+        // The scene can unload while the balance requests are in flight.
+        if (this == null) return;
 
         Debug.Log($"[LevelDisplay] Level: {level}, XP: {xp}");
 

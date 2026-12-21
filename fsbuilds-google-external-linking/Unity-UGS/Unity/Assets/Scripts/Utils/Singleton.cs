@@ -7,7 +7,7 @@ namespace Utils
         private static T instance;
         private static bool applicationIsQuitting;
         
-        public static bool IsAlive => !applicationIsQuitting && instance is not null;
+        public static bool IsAlive => !applicationIsQuitting && instance != null;
 
         public static T Instance
         {
@@ -23,7 +23,7 @@ namespace Utils
 
         protected virtual void Awake()
         {
-            if (instance is not null && instance != this)
+            if (instance != null && instance != this)
             {
                 Debug.LogError($"[Singleton] Duplicate instance of {typeof(T)} found. Destroying {name}.");
                 Destroy(this);

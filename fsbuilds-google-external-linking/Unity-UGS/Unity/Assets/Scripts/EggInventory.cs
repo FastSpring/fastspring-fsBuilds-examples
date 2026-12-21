@@ -22,6 +22,8 @@ public class EggInventory : MonoBehaviour
 
     public void CycleNextEgg()
     {
+        if (availableEggTypes == null || availableEggTypes.Count == 0) return;
+
         _selectedIndex = (_selectedIndex + 1) % availableEggTypes.Count;
     }
 

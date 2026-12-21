@@ -1,8 +1,8 @@
 // Standalone test for Google's externalTransactions.create call — decouples
-// "does Google now accept externalContentLinkDetails" from the full
+// "does Google accept this program's payload shape" from the full
 // app+webhook pipeline. Mirrors app/utils/google.ts's reportTransactionToGoogle
-// exactly (same endpoint, same request body shape, same auth), so a pass/fail
-// here is a direct answer to the README's open question, not an approximation.
+// exactly (same endpoint, same request body construction, same auth), so a
+// pass/fail here is a direct answer, not an approximation.
 //
 // Usage:
 //   GOOGLE_SERVICE_ACCOUNT_JSON='<the full service account JSON>' \
@@ -21,7 +21,20 @@
 //   --preTax <amount>              Defaults to 4.99
 //   --tax <amount>                 Defaults to 0.40
 //   --currency <code>              Defaults to USD
-//   --packageName <id>             Defaults to com.ollieinteractive.fastspringpoc
+//   --regionCode <code>            Defaults to US — use the token's real
+//                                   buyer country for --program billing_choice
+//                                   (e.g. DE), since Google validates it
+//                                   against the token's actual eligibility
+//   --packageName <id>             Defaults to the GOOGLE_PACKAGE_NAME environment variable
+//   --program <name>               external_content_link (default),
+//                                   alternative_billing (EEA), or
+//                                   billing_choice — decides which
+//                                   program_details field (if any) is sent,
+//                                   mirroring app/utils/google.ts exactly.
+//                                   billing_choice currently sends none — see
+//                                   that file's comment for why — so this is
+//                                   exactly the call that answers whether
+//                                   that hypothesis is right.
 //
 // Also requires GOOGLE_SERVICE_ACCOUNT_JSON in the environment (same variable
 // the real backend uses) — either the raw JSON string, or set
@@ -55,12 +68,22 @@ async function main() {
     process.exit(1);
   }
 
-  const packageName = args.packageName || 'com.ollieinteractive.fastspringpoc';
+  const packageName = args.packageName || process.env.GOOGLE_PACKAGE_NAME;
+  if (!packageName) {
+    throw new Error('Pass --packageName <id> or set GOOGLE_PACKAGE_NAME.');
+  }
   const externalTransactionId = args.id || `test-${Date.now()}`;
   const preTaxAmount = Number(args.preTax ?? 4.99);
   const taxAmount = Number(args.tax ?? 0.40);
   const currency = args.currency || 'USD';
+  const regionCode = args.regionCode || 'US';
   const completedAtMs = Date.now();
+  const program = args.program || 'external_content_link';
+
+  if (program !== 'external_content_link' && program !== 'alternative_billing' && program !== 'billing_choice') {
+    console.error(`Unrecognized --program "${program}" — expected "external_content_link", "alternative_billing" or "billing_choice".`);
+    process.exit(1);
+  }
 
   let serviceAccountJsonRaw = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
   if (!serviceAccountJsonRaw && process.env.GOOGLE_SERVICE_ACCOUNT_JSON_PATH) {
@@ -85,9 +108,9 @@ async function main() {
     process.exit(1);
   }
 
-  // Identical shape to app/utils/google.ts's reportTransactionToGoogle —
-  // keep these two in sync if the real request body ever changes.
-  const requestBody = {
+  // Identical construction to app/utils/google.ts's reportTransactionToGoogle
+  // — keep these two in sync if either's request body ever changes.
+  const requestBody: any = {
     originalPreTaxAmount: {
       priceMicros: toPriceMicros(preTaxAmount),
       currency
@@ -101,14 +124,18 @@ async function main() {
       externalTransactionToken: args.token
     },
     userTaxAddress: {
-      regionCode: 'US'
-    },
-    externalContentLinkDetails: {
-      linkType: 'LINK_TO_DIGITAL_CONTENT_OFFER'
+      regionCode
     }
   };
 
-  console.log('--- Request ---');
+  if (program === 'external_content_link') {
+    requestBody.externalContentLinkDetails = { linkType: 'LINK_TO_DIGITAL_CONTENT_OFFER' };
+  }
+  // alternative_billing: no program_details field, per Google's backend guide.
+  // billing_choice: no program_details field. Verified on a device (UK, Australia and
+  // Japan, November 2026): Google accepted the report. See app/utils/google.ts's comment.
+
+  console.log(`--- Request (program: ${program}) ---`);
   console.log(`POST https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${packageName}/externalTransactions?externalTransactionId=${encodeURIComponent(externalTransactionId)}`);
   console.log(JSON.stringify(requestBody, null, 2));
 
@@ -130,14 +157,18 @@ async function main() {
   console.log(JSON.stringify(data, null, 2));
 
   if (response.ok) {
-    console.log('\nSuccess — externalContentLinkDetails was accepted. The 400 documented in README.md appears to be resolved for this app.');
+    console.log(`\nSuccess — the ${program} payload shape was accepted (transactionState: ${data?.transactionState}).`);
+    if (program === 'billing_choice') {
+      console.log('This confirms the no-program_details-field hypothesis in app/utils/google.ts — update that comment to say so.');
+    }
   } else if (
+    program === 'external_content_link' &&
     typeof data?.error?.message === 'string' &&
     data.error.message.includes('external_content_link_details must be set')
   ) {
     console.log('\nSame 400 as documented in README.md — still unresolved on Google\'s side for this app.');
   } else {
-    console.log('\nRejected, but with a different error than the documented 400 — read the message above before concluding anything.');
+    console.log(`\nRejected for program "${program}" — read the message above before concluding anything (e.g. a missing program_details field, a wrong region for this token, or the account not being enrolled for this program).`);
   }
 }
 

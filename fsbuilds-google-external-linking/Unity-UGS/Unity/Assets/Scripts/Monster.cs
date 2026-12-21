@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using UnityEngine;
-using UnityEngine.UI;
 
 public class Monster : MonoBehaviour
 {
@@ -14,6 +13,13 @@ public class Monster : MonoBehaviour
     private Color _originalColor;
     private HPBarDisplay _hpBarDisplay;
     private GameObject _hpBarObj;
+    private RectTransform _hpBarRect;
+
+    // Looked up once, not on every frame or click.
+    private Camera _camera;
+    private GameObject _canvas;
+    private RectTransform _canvasRect;
+    private GameObject _character;
 
     private bool _isDead = false;
     private int _pendingDamage = 0;
@@ -36,30 +42,43 @@ public class Monster : MonoBehaviour
 
         _originalColor = _spriteRenderer.color;
 
-        if (hpBarPrefab != null)
+        if (hpBarPrefab != null && FindCanvas() != null)
         {
-            var canvas = GameObject.Find("Canvas");
-            if (canvas != null)
-            {
-                _hpBarObj = Instantiate(hpBarPrefab, canvas.transform);
-                _hpBarDisplay = _hpBarObj.GetComponent<HPBarDisplay>();
-                UpdateHPBar();
-            }
+            _hpBarObj = Instantiate(hpBarPrefab, _canvas.transform);
+            _hpBarRect = _hpBarObj.GetComponent<RectTransform>();
+            _hpBarDisplay = _hpBarObj.GetComponent<HPBarDisplay>();
+            UpdateHPBar();
         }
+    }
+
+    private GameObject FindCanvas()
+    {
+        if (_canvas == null)
+        {
+            _canvas = GameObject.Find("Canvas");
+            _canvasRect = _canvas != null ? _canvas.GetComponent<RectTransform>() : null;
+        }
+        return _canvas;
+    }
+
+    private Camera MainCamera()
+    {
+        if (_camera == null) _camera = Camera.main;
+        return _camera;
     }
 
     private void Update()
     {
         if (_hpBarObj != null)
         {
-            var screenPos = Camera.main.WorldToScreenPoint(transform.position + Vector3.up * 1.5f);
+            var screenPos = MainCamera().WorldToScreenPoint(transform.position + Vector3.up * 1.5f);
             RectTransformUtility.ScreenPointToLocalPointInRectangle(
-                _hpBarObj.transform.parent.GetComponent<RectTransform>(),
+                _canvasRect,
                 screenPos,
                 null,
                 out Vector2 localPos
             );
-            _hpBarObj.GetComponent<RectTransform>().localPosition = localPos;
+            _hpBarRect.localPosition = localPos;
         }
     }
 
@@ -68,7 +87,8 @@ public class Monster : MonoBehaviour
         if (_isDead) return;
         if (_currentHP - _pendingDamage <= 0) return;
 
-        var character = GameObject.Find("Character");
+        if (_character == null) _character = GameObject.Find("Character");
+        var character = _character;
         var eggData = EggInventory.Instance?.GetSelectedEgg();
         var damage = EggGameManager.Instance.GetSelectedEggDamage();
 
@@ -82,14 +102,14 @@ public class Monster : MonoBehaviour
             var characterHolder = character.GetComponent<CharacterEggHolder>();
             var launchPos = characterHolder != null ? characterHolder.GetHeldEggPosition() : character.transform.position;
 
-           projScript.Launch(launchPos, transform.position, eggData.sprite, () =>
-{
-    if (this != null && gameObject != null)
-    {
-        _pendingDamage -= damage;
-        TakeDamage(damage);
-    }
-});
+            projScript.Launch(launchPos, transform.position, eggData.sprite, () =>
+            {
+                if (this != null && gameObject != null)
+                {
+                    _pendingDamage -= damage;
+                    TakeDamage(damage);
+                }
+            });
         }
         else
         {
@@ -111,22 +131,18 @@ public class Monster : MonoBehaviour
 
             if (_hpBarObj != null) Destroy(_hpBarObj);
 
-            if (coinPopupPrefab != null)
+            if (coinPopupPrefab != null && FindCanvas() != null)
             {
-                var canvas = GameObject.Find("Canvas");
-                if (canvas != null)
-                {
-                    var popup = Instantiate(coinPopupPrefab, canvas.transform);
-                    var screenPos = Camera.main.WorldToScreenPoint(transform.position);
-                    RectTransformUtility.ScreenPointToLocalPointInRectangle(
-                        canvas.GetComponent<RectTransform>(),
-                        screenPos,
-                        null,
-                        out Vector2 localPos
-                    );
-                    popup.GetComponent<RectTransform>().localPosition = localPos;
-                    popup.GetComponent<CoinPopup>().Show(_coinReward);
-                }
+                var popup = Instantiate(coinPopupPrefab, _canvas.transform);
+                var screenPos = MainCamera().WorldToScreenPoint(transform.position);
+                RectTransformUtility.ScreenPointToLocalPointInRectangle(
+                    _canvasRect,
+                    screenPos,
+                    null,
+                    out Vector2 localPos
+                );
+                popup.GetComponent<RectTransform>().localPosition = localPos;
+                popup.GetComponent<CoinPopup>().Show(_coinReward);
             }
 
             EggGameManager.Instance.AddScore(_coinReward);

@@ -1,138 +1,105 @@
-using System;
 using System.IO;
 using UnityEditor;
+using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
 using UnityEngine;
 
 namespace Editor
 {
+    /// <summary>
+    /// Batch-mode builds for .github/workflows/build.yml
+    /// (-executeMethod Editor.BuildScript.BuildXxx). The iOS builds pick the window
+    /// the checkout opens in through a scripting define (see Checkout.Open), and every
+    /// build puts the project's own settings back afterwards so a run never leaves
+    /// ProjectSettings.asset modified.
+    /// </summary>
     public static class BuildScript
     {
-        private const string GameName = "FastSprintUnity";
+        private const string GameName = "FastSpringUnity";
 
         // ----------------- ANDROID ----------------- //
-        public static void BuildAndroidWebView()
-        {
-            SetDefines(BuildTargetGroup.Android, "ANDROID_WEBVIEW");
 
-            var buildPath = "Builds/Android-WebView";
-            Directory.CreateDirectory(buildPath);
-
-            BuildPipeline.BuildPlayer(
-                GetScenes(),
-                Path.Combine(buildPath, $"{GameName}-WebView.apk"),
-                BuildTarget.Android,
-                BuildOptions.None
-            );
-        }
-
-        public static void BuildAndroidChromeTabs()
-        {
-            SetDefines(BuildTargetGroup.Android, "ANDROID_CHROMETABS");
-
-            var buildPath = "Builds/Android-ChromeTabs";
-            Directory.CreateDirectory(buildPath);
-
-            BuildPipeline.BuildPlayer(
-                GetScenes(),
-                Path.Combine(buildPath, $"{GameName}-ChromeTabs.apk"),
-                BuildTarget.Android,
-                BuildOptions.None
-            );
-        }
-        
-        public static void BuildAndroidExternalChrome()
-        {
-            SetDefines(BuildTargetGroup.Android, "ANDROID_EXTERNALCHROME");
-
-            var buildPath = "Builds/Android-ExternalChrome";
-            Directory.CreateDirectory(buildPath);
-
-            BuildPipeline.BuildPlayer(
-                GetScenes(),
-                Path.Combine(buildPath, $"{GameName}-ExternalChrome.apk"),
-                BuildTarget.Android,
-                BuildOptions.None
-            );
-        }
+        // Every Google program's checkout opens in the app's own WebView, so there is one
+        // Android build and no scripting define to choose a browser.
+        public static void BuildAndroid() =>
+            Build(BuildTarget.Android, NamedBuildTarget.Android, null, $"Builds/Android/{GameName}.apk", BuildOptions.None);
 
         // ----------------- IOS ----------------- //
 
-        public static void BuildiOSDevice()
+        public static void BuildiOSDevice() =>
+            BuildIos("iOS-Device", "IOS_DEVICE", iOSSdkVersion.DeviceSDK, BuildOptions.None);
+
+        public static void BuildiOSDeviceWebView() =>
+            BuildIos("iOS-Device-WebView", "IOS_DEVICE;USE_WKWEBVIEW", iOSSdkVersion.DeviceSDK, BuildOptions.None);
+
+        public static void BuildiOSSimulator() =>
+            BuildIos("iOS-Simulator", "IOS_SIMULATOR;USE_WKWEBVIEW", iOSSdkVersion.SimulatorSDK, BuildOptions.Development);
+
+        private static void BuildIos(string folder, string defines, iOSSdkVersion sdk, BuildOptions options)
         {
-            SetDefines(BuildTargetGroup.iOS, "IOS_DEVICE");
+            const int arm64 = 1;
+            var previousSdk = PlayerSettings.iOS.sdkVersion;
+            var previousArchitecture = PlayerSettings.GetArchitecture(BuildTargetGroup.iOS);
+            var previousBackend = PlayerSettings.GetScriptingBackend(NamedBuildTarget.iOS);
 
-            var buildPath = "Builds/iOS-Device";
-            Directory.CreateDirectory(buildPath);
+            PlayerSettings.iOS.sdkVersion = sdk;
+            PlayerSettings.SetArchitecture(BuildTargetGroup.iOS, arm64);
+            PlayerSettings.SetScriptingBackend(NamedBuildTarget.iOS, ScriptingImplementation.IL2CPP);
 
-            PlayerSettings.iOS.sdkVersion = iOSSdkVersion.DeviceSDK;
-            PlayerSettings.SetArchitecture(BuildTargetGroup.iOS, 1); // ARM64
-
-            BuildPipeline.BuildPlayer(
-                GetScenes(),
-                buildPath,
-                BuildTarget.iOS,
-                BuildOptions.None
-            );
-
-            Debug.Log($"iOS Device build finished at {buildPath}");
-        }
-        
-        public static void BuildiOSDeviceWebView()
-        {
-            SetDefines(BuildTargetGroup.iOS, "IOS_DEVICE;USE_WKWEBVIEW");
-            
-            var buildPath = "Builds/iOS-Device-WebView";
-            Directory.CreateDirectory(buildPath);
-
-            PlayerSettings.iOS.sdkVersion = iOSSdkVersion.DeviceSDK;
-            PlayerSettings.SetArchitecture(BuildTargetGroup.iOS, 1); // ARM64
-
-            BuildPipeline.BuildPlayer(
-                GetScenes(),
-                buildPath,
-                BuildTarget.iOS,
-                BuildOptions.None
-            );
-        }
-
-        public static void BuildiOSSimulator()
-        {
-            SetDefines(BuildTargetGroup.iOS, "IOS_SIMULATOR;USE_WKWEBVIEW");
-
-            var path = "Builds/iOS-Simulator";
-            Directory.CreateDirectory(path);
-
-            PlayerSettings.iOS.sdkVersion = iOSSdkVersion.SimulatorSDK;
-            PlayerSettings.SetArchitecture(BuildTargetGroup.iOS, 1); // x86_64
-            PlayerSettings.SetScriptingBackend(BuildTargetGroup.iOS, ScriptingImplementation.IL2CPP);
-
-            BuildPlayerOptions opts = new BuildPlayerOptions
+            try
             {
-                scenes = EditorBuildSettingsScene.GetActiveSceneList(EditorBuildSettings.scenes),
-                locationPathName = path,
-                target = BuildTarget.iOS,
-                options = BuildOptions.Development
-            };
-
-            var report = BuildPipeline.BuildPlayer(opts);
-            if (report.summary.result != BuildResult.Succeeded)
-                Debug.LogError("iOS Simulator build failed!");
-            else
-                Debug.Log($"iOS Simulator build finished at {path}");
+                Build(BuildTarget.iOS, NamedBuildTarget.iOS, defines, $"Builds/{folder}", options);
+            }
+            finally
+            {
+                PlayerSettings.iOS.sdkVersion = previousSdk;
+                PlayerSettings.SetArchitecture(BuildTargetGroup.iOS, previousArchitecture);
+                PlayerSettings.SetScriptingBackend(NamedBuildTarget.iOS, previousBackend);
+            }
         }
 
         // ----------------- HELPERS ----------------- //
 
-        private static string[] GetScenes()
+        private static void Build(
+            BuildTarget target, NamedBuildTarget group, string defines /* null: leave the project's own */, string output, BuildOptions options)
         {
-            return Array.ConvertAll(EditorBuildSettings.scenes, s => s.path);
-        }
+            // An .apk is a file, an iOS build is a folder; either way its parent must exist.
+            Directory.CreateDirectory(Path.HasExtension(output) ? Path.GetDirectoryName(output) : output);
 
-        private static void SetDefines(BuildTargetGroup group, string define)
-        {
-            PlayerSettings.SetScriptingDefineSymbolsForGroup(group, define);
-            Debug.Log($"Set define symbols for {group}: {define}");
+            var previousDefines = PlayerSettings.GetScriptingDefineSymbols(group);
+            BuildReport report;
+            try
+            {
+                if (defines != null)
+                {
+                    PlayerSettings.SetScriptingDefineSymbols(group, defines);
+                    Debug.Log($"Building {target} with define symbols: {defines}");
+                }
+
+                report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
+                {
+                    // Only the scenes ticked in Build Settings.
+                    scenes = EditorBuildSettingsScene.GetActiveSceneList(EditorBuildSettings.scenes),
+                    locationPathName = output,
+                    target = target,
+                    options = options
+                });
+            }
+            finally
+            {
+                PlayerSettings.SetScriptingDefineSymbols(group, previousDefines);
+            }
+
+            // In batch mode a failed build must end the process with a non-zero
+            // code, or the workflow carries on with a partial output.
+            if (report.summary.result != BuildResult.Succeeded)
+            {
+                Debug.LogError($"{target} build failed: {report.summary.result}");
+                EditorApplication.Exit(1);
+                return;
+            }
+
+            Debug.Log($"{target} build finished at {output}");
         }
     }
 }
