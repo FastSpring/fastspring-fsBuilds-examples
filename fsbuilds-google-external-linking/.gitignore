@@ -127,6 +127,7 @@ node_modules
 
 # Secrets and signing material (rotate anything that was ever committed)
 Unity-UGS/Backend/public/certs/*.pem
+!Unity-UGS/Backend/public/certs/publiccert.pem
 Unity-UGS/Unity/AndroidKeystores/
 Unity-UGS/Unity/.utmp/
 # Compiled backend output (the host runs `npm run build`)

@@ -39,7 +39,7 @@ The example expects you to have the following.
 
 1. A [FastSpring](https://fastspring.com/) account with a product for each item you sell (for example `coinpack-150`) under **Catalog → Products**.
 2. An embedded checkout under **Checkouts → Embedded Checkouts**, with the product assigned to it. Note the storefront URL.
-3. A public certificate uploaded under **Developer Tools → Store Builder Library**. [`Backend/public/certs/how_to_generate_certs.txt`](Backend/public/certs/how_to_generate_certs.txt) has the generation steps. The private key stays on the backend, and is never committed.
+3. A public certificate uploaded under **Developer Tools → Store Builder Library**. [`Backend/public/certs/how_to_generate_certs.txt`](Backend/public/certs/how_to_generate_certs.txt) has the generation steps. The private key stays on the backend, and is never committed. A store has one certificate for the whole store, so upload yours to a store that nobody else signs against.
 4. One webhook under **Developer Tools → Webhooks**, pointing at your backend's `/webhook` endpoint, with the `order.completed` and `return.created` events (the second reports refunds to Google) and an HMAC SHA256 secret. A second webhook would grant coins twice.
 
 ### Unity Gaming Services
