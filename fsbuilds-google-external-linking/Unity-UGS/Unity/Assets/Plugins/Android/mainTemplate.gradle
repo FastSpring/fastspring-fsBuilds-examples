@@ -3,9 +3,33 @@ apply from: '../shared/keepUnitySymbols.gradle'
 **APPLY_PLUGINS**
 
 dependencies {
-    implementation 'androidx.browser:browser:1.5.0'
     implementation 'androidx.webkit:webkit:1.14.0'
     implementation 'com.google.android.gms:play-services-wallet:19.5.0'
+    // Google Play Billing Library, forced to 9.1.0 for Billing Choice (UK, Australia, Japan).
+    // Google's Billing Choice docs require 9.1+, and on 8.3.0 enableBillingProgram
+    // throws "DeveloperProvidedBillingListener can only be set when enabling the
+    // EXTERNAL_PAYMENTS billing program". Unity IAP injects its own pin
+    // (com.unity.purchasing's IAPAndroidDependencies.cs — 8.3.0 in 5.3.1; even
+    // the newest Unity IAP, 5.4.4, only reaches 9.0.0) into this same module
+    // after generation, and Gradle resolves two declarations of one module to
+    // the highest version, so this line wins. If Unity IAP is ever upgraded past
+    // 9.1.0, this can be removed.
+    implementation 'com.android.billingclient:billing:9.1.0'
+    // Billing 9.1.0 pulls in play-services-base -> AndroidX lifecycle ->
+    // kotlinx-coroutines-android 1.6.4 -> kotlin-stdlib-jdk8/jdk7 1.6.21, while
+    // something else already brings kotlin-stdlib 1.8.22. Since Kotlin 1.8 the
+    // jdk7/jdk8 artifacts were merged into kotlin-stdlib, so the old ones
+    // duplicate its classes and :launcher:checkDebugDuplicateClasses fails.
+    // Pinning them to 1.8.22 turns them into empty stubs (Kotlin's documented
+    // fix). Verified with Gradle against the generated project.
+    constraints {
+        implementation('org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22') {
+            because('kotlin-stdlib-jdk7 is merged into kotlin-stdlib since 1.8')
+        }
+        implementation('org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22') {
+            because('kotlin-stdlib-jdk8 is merged into kotlin-stdlib since 1.8')
+        }
+    }
     implementation fileTree(dir: 'libs', include: ['*.jar'])
 **DEPS**}
 

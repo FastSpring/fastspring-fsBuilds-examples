@@ -1,4 +1,3 @@
-using System;
 using System.Collections;
 using System.Text;
 using UnityEngine;
@@ -7,6 +6,9 @@ using Utils;
 
 public class EggGameManager : MonoBehaviour
 {
+    private const int RoundCost = 10;
+    private const int RequestTimeoutSeconds = 20;
+
     public static EggGameManager Instance { get; private set; }
 
     [SerializeField] private MonsterSpawner monsterSpawner;
@@ -16,7 +18,9 @@ public class EggGameManager : MonoBehaviour
 
     private int _score = 0;
     private float _timeRemaining;
+    private int _lastShownSecond = -1;
     private bool _roundActive = false;
+    private bool _roundStarting = false;
 
     private void Awake()
     {
@@ -25,6 +29,7 @@ public class EggGameManager : MonoBehaviour
             Destroy(gameObject);
             return;
         }
+
         Instance = this;
     }
 
@@ -35,6 +40,10 @@ public class EggGameManager : MonoBehaviour
 
     private IEnumerator SpendAndStartRound()
     {
+        // A double tap on Play Again must not spend twice or start two rounds.
+        if (_roundStarting) yield break;
+        _roundStarting = true;
+
         var token = Managers.AuthManager.Instance?.AccessToken;
         if (string.IsNullOrEmpty(token))
         {
@@ -43,18 +52,12 @@ public class EggGameManager : MonoBehaviour
             yield break;
         }
 
-        var jsonBody = "{\"amount\": 10}";
-        using var request = new UnityWebRequest($"{StoreConfig.BackendBaseUrl}/spend", "POST");
-        request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(jsonBody));
-        request.downloadHandler = new DownloadHandlerBuffer();
-        request.SetRequestHeader("Content-Type", "application/json");
-        request.SetRequestHeader("Authorization", token);
-
+        using var request = CreateBackendPost("/spend", $"{{\"amount\": {RoundCost}}}", token);
         yield return request.SendWebRequest();
 
         if (request.result == UnityWebRequest.Result.Success)
         {
-            Debug.Log($"[EggGameManager] Spent 10 coins: {request.downloadHandler.text}");
+            Debug.Log($"[EggGameManager] Spent {RoundCost} coins: {request.downloadHandler.text}");
             Managers.EconomyManager.Instance?.Fetch();
         }
         else
@@ -70,6 +73,8 @@ public class EggGameManager : MonoBehaviour
         _score = 0;
         _timeRemaining = roundDuration;
         _roundActive = true;
+        _roundStarting = false;
+        _lastShownSecond = -1;
         eggGameUI.UpdateScore(0);
         eggGameUI.UpdateTimer((int)roundDuration);
         monsterSpawner.StartSpawning();
@@ -80,7 +85,14 @@ public class EggGameManager : MonoBehaviour
         if (!_roundActive) return;
 
         _timeRemaining -= Time.deltaTime;
-        eggGameUI.UpdateTimer(Mathf.CeilToInt(_timeRemaining));
+
+        // The label only changes once a second, so only touch it then.
+        var secondsLeft = Mathf.CeilToInt(_timeRemaining);
+        if (secondsLeft != _lastShownSecond)
+        {
+            _lastShownSecond = secondsLeft;
+            eggGameUI.UpdateTimer(secondsLeft);
+        }
 
         if (_timeRemaining <= 0)
         {
@@ -88,26 +100,47 @@ public class EggGameManager : MonoBehaviour
         }
     }
 
-private void EndRound()
-{
-    _roundActive = false;
-    monsterSpawner.StopSpawning();
-
-    foreach (var monster in FindObjectsOfType<Monster>())
+    private void EndRound()
     {
-        Destroy(monster.gameObject);
+        _roundActive = false;
+        monsterSpawner.StopSpawning();
+
+        foreach (var monster in FindObjectsByType<Monster>(FindObjectsSortMode.None))
+        {
+            Destroy(monster.gameObject);
+        }
+
+        eggGameUI.ShowRoundComplete(_score);
+        StartCoroutine(EarnCoins(_score));
+        StartCoroutine(EarnEggs(_score));
+        StartCoroutine(CheckLevelUp(_score));
+
+        if (levelDisplay != null)
+        {
+            _ = levelDisplay.RefreshDisplay();
+        }
     }
 
-    eggGameUI.ShowRoundComplete(_score);
-    StartCoroutine(EarnCoins(_score));
-    StartCoroutine(EarnEggs(_score));
-    StartCoroutine(CheckLevelUp(_score));
-
-    if (levelDisplay != null)
+    public void AddScore(int amount)
     {
-        _ = levelDisplay.RefreshDisplay();
+        if (!_roundActive) return;
+
+        _score += amount;
+        eggGameUI.UpdateScore(_score);
     }
-}
+
+    public int GetSelectedEggDamage()
+    {
+        return EggInventory.Instance?.GetSelectedDamage() ?? 1;
+    }
+
+    // Wired to the Play Again button in GameplayScene.
+    public void PlayAgain()
+    {
+        eggGameUI.HideRoundComplete();
+        StartCoroutine(SpendAndStartRound());
+    }
+
     private IEnumerator EarnCoins(int amount)
     {
         if (amount <= 0) yield break;
@@ -115,13 +148,7 @@ private void EndRound()
         var token = Managers.AuthManager.Instance?.AccessToken;
         if (string.IsNullOrEmpty(token)) yield break;
 
-        var jsonBody = $"{{\"amount\": {amount}}}";
-        using var request = new UnityWebRequest($"{StoreConfig.BackendBaseUrl}/earn", "POST");
-        request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(jsonBody));
-        request.downloadHandler = new DownloadHandlerBuffer();
-        request.SetRequestHeader("Content-Type", "application/json");
-        request.SetRequestHeader("Authorization", token);
-
+        using var request = CreateBackendPost("/earn", $"{{\"amount\": {amount}}}", token);
         yield return request.SendWebRequest();
 
         if (request.result == UnityWebRequest.Result.Success)
@@ -134,74 +161,58 @@ private void EndRound()
             Debug.LogWarning($"[EggGameManager] Earn failed: {request.error}");
         }
     }
-private IEnumerator EarnEggs(int score)
-{
-    if (score <= 0) yield break;
 
-    var token = Managers.AuthManager.Instance?.AccessToken;
-    if (string.IsNullOrEmpty(token)) yield break;
-
-    var jsonBody = $"{{\"score\": {score}}}";
-    using var request = new UnityWebRequest($"{StoreConfig.BackendBaseUrl}/earnEggs", "POST");
-    request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(jsonBody));
-    request.downloadHandler = new DownloadHandlerBuffer();
-    request.SetRequestHeader("Content-Type", "application/json");
-    request.SetRequestHeader("Authorization", token);
-
-    yield return request.SendWebRequest();
-
-    if (request.result == UnityWebRequest.Result.Success)
+    private IEnumerator EarnEggs(int score)
     {
-        Debug.Log($"[EggGameManager] Earned eggs: {request.downloadHandler.text}");
-    }
-    else
-    {
-        Debug.LogWarning($"[EggGameManager] EarnEggs failed: {request.error}");
-    }
-}
-   public void AddScore(int amount)
-{
-    if (!_roundActive) return;
-    _score += amount;
-    eggGameUI.UpdateScore(_score);
-}
+        if (score <= 0) yield break;
 
-public int GetSelectedEggDamage()
-{
-    return EggInventory.Instance?.GetSelectedDamage() ?? 1;
-}
-    public int GetScore() => _score;
-    public void ResetScore() => _score = 0;
+        var token = Managers.AuthManager.Instance?.AccessToken;
+        if (string.IsNullOrEmpty(token)) yield break;
 
-    public void PlayAgain()
-    {
-        eggGameUI.HideRoundComplete();
-        StartCoroutine(SpendAndStartRound());
+        using var request = CreateBackendPost("/earnEggs", $"{{\"score\": {score}}}", token);
+        yield return request.SendWebRequest();
+
+        if (request.result == UnityWebRequest.Result.Success)
+        {
+            Debug.Log($"[EggGameManager] Earned eggs: {request.downloadHandler.text}");
+        }
+        else
+        {
+            Debug.LogWarning($"[EggGameManager] EarnEggs failed: {request.error}");
+        }
     }
 
-private IEnumerator CheckLevelUp(int xpEarned)
-{
-    if (xpEarned <= 0) yield break;
-
-    var token = Managers.AuthManager.Instance?.AccessToken;
-    if (string.IsNullOrEmpty(token)) yield break;
-
-    var jsonBody = $"{{\"xpEarned\": {xpEarned}}}";
-    using var request = new UnityWebRequest($"{StoreConfig.BackendBaseUrl}/checkLevelUp", "POST");
-    request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(jsonBody));
-    request.downloadHandler = new DownloadHandlerBuffer();
-    request.SetRequestHeader("Content-Type", "application/json");
-    request.SetRequestHeader("Authorization", token);
-
-    yield return request.SendWebRequest();
-
-    if (request.result == UnityWebRequest.Result.Success)
+    private IEnumerator CheckLevelUp(int xpEarned)
     {
-        Debug.Log($"[EggGameManager] Level check: {request.downloadHandler.text}");
+        if (xpEarned <= 0) yield break;
+
+        var token = Managers.AuthManager.Instance?.AccessToken;
+        if (string.IsNullOrEmpty(token)) yield break;
+
+        using var request = CreateBackendPost("/checkLevelUp", $"{{\"xpEarned\": {xpEarned}}}", token);
+        yield return request.SendWebRequest();
+
+        if (request.result == UnityWebRequest.Result.Success)
+        {
+            Debug.Log($"[EggGameManager] Level check: {request.downloadHandler.text}");
+        }
+        else
+        {
+            Debug.LogWarning($"[EggGameManager] CheckLevelUp failed: {request.error}");
+        }
     }
-    else
+
+    // The backend calls above all send a small JSON body with the player's Unity token.
+    private static UnityWebRequest CreateBackendPost(string path, string jsonBody, string token)
     {
-        Debug.LogWarning($"[EggGameManager] CheckLevelUp failed: {request.error}");
+        var request = new UnityWebRequest($"{StoreConfig.BackendBaseUrl}{path}", UnityWebRequest.kHttpVerbPOST)
+        {
+            uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(jsonBody)),
+            downloadHandler = new DownloadHandlerBuffer(),
+            timeout = RequestTimeoutSeconds
+        };
+        request.SetRequestHeader("Content-Type", "application/json");
+        request.SetRequestHeader("Authorization", token);
+        return request;
     }
-}
 }

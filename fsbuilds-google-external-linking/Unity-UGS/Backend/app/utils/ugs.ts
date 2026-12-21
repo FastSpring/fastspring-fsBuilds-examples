@@ -1,125 +1,117 @@
+import { createPublicKey } from 'crypto';
+import { AuthError } from './errors';
+
 const axios = require('axios');
 const jwt = require('jsonwebtoken');
-const jwktopem = require('jwk-to-pem');
 
-// Module-level cache variables
-let cachedJWKS: any = null;
-let lastFetchTime: number = 0;
-const CACHE_DURATION: number = 4 * 60 * 60 * 1000; // 24 hours in milliseconds
-const UNITY_JWKS_URL: string = 'https://api.prd.identity.corp.unity3d.com/.well-known/jwks.json';
-const UNITY_AUTH_URL: string = `https://services.api.unity.com/auth/v1/token-exchange?projectId=${process.env.UGS_PROJECT_ID}&environmentId=${process.env.UGS_ENV_ID}`;
-const UNITY_SCRIPT_URL: string = `https://cloud-code.services.api.unity.com/v1/projects/${process.env.UGS_PROJECT_ID}/scripts/VirtualPurchase`;
+const UNITY_JWKS_URL = 'https://api.prd.identity.corp.unity3d.com/.well-known/jwks.json';
+const JWKS_CACHE_MS = 4 * 60 * 60 * 1000;
+// An unknown key id forces a refetch of Unity's keys. Anyone can send one, so
+// refetching is limited to this often, and a flood of bad tokens costs one
+// request to Unity a minute instead of one per request.
+const JWKS_MIN_REFETCH_MS = 60 * 1000;
+// Every call to Unity gets a limit, so a stalled service ends the request
+// instead of holding the function until the platform cuts it off.
+const REQUEST_TIMEOUT_MS = 10 * 1000;
+
+// Read when used, not when the module loads, so they don't depend on dotenv
+// having run first.
+const projectId = () => process.env.UGS_PROJECT_ID;
+const bearer = (accessToken: string) => ({
+  headers: { Authorization: `Bearer ${accessToken}` },
+  timeout: REQUEST_TIMEOUT_MS
+});
 
 export async function tokenExchange() {
-  const res = await axios.post(UNITY_AUTH_URL,
-    {},
-    {
-      headers: {
-        'Authorization': `Basic ${process.env.UGS_SERVICE_ACCOUNT_SECRET}`
-      }
-    }
-  )
+  const url = `https://services.api.unity.com/auth/v1/token-exchange?projectId=${projectId()}&environmentId=${process.env.UGS_ENV_ID}`;
+  const res = await axios.post(url, {}, {
+    headers: { Authorization: `Basic ${process.env.UGS_SERVICE_ACCOUNT_SECRET}` },
+    timeout: REQUEST_TIMEOUT_MS
+  });
 
   return res.data;
 }
 
-export async function virtualPurchase(accessToken, playerId, productId) {
-  const res = await axios.post(UNITY_SCRIPT_URL,
-    { params: { playerId, productId } },
-    { headers: { 'Authorization': `Bearer ${accessToken}`} }
-  );
-
+// Runs one of the project's Cloud Code scripts as the service account. The
+// scripts live in the Unity dashboard, not in this repo.
+async function runCloudCodeScript(scriptName: string, accessToken: string, params: Record<string, unknown>) {
+  const url = `https://cloud-code.services.api.unity.com/v1/projects/${projectId()}/scripts/${scriptName}`;
+  const res = await axios.post(url, { params }, bearer(accessToken));
   return res.data;
 }
 
-async function fetchJWKS() {
+export const virtualPurchase = (accessToken: string, playerId: string, productId: string) =>
+  runCloudCodeScript('VirtualPurchase', accessToken, { playerId, productId });
+
+export const spendCoins = (accessToken: string, playerId: string, amount: number) =>
+  runCloudCodeScript('SpendCoins', accessToken, { playerId, amount });
+
+export const earnCoins = (accessToken: string, playerId: string, amount: number) =>
+  runCloudCodeScript('EarnCoins', accessToken, { playerId, amount });
+
+export const earnEggs = (accessToken: string, playerId: string, score: number) =>
+  runCloudCodeScript('EarnEggs', accessToken, { playerId, score });
+
+export const checkLevelUp = (accessToken: string, playerId: string, xpEarned: number) =>
+  runCloudCodeScript('CheckLevelUp', accessToken, { playerId, xpEarned });
+
+export async function grantCurrency(accessToken: string, playerId: string, currencyId: string, amount: number) {
+  const url = `https://economy.services.api.unity.com/v2/projects/${projectId()}/players/${encodeURIComponent(playerId)}/currencies/${encodeURIComponent(currencyId)}/increment`;
+  const res = await axios.post(url, { amount }, bearer(accessToken));
+  return res.data;
+}
+
+let cachedJwks: { keys: any[] } | null = null;
+let jwksFetchedAt = 0;
+let jwksAttemptedAt = 0;
+
+async function getJwks(forceRefresh = false): Promise<{ keys: any[] }> {
+  if (cachedJwks) {
+    const age = Date.now() - jwksFetchedAt;
+    if (!forceRefresh && age < JWKS_CACHE_MS) return cachedJwks;
+    // Limited by the last ATTEMPT, not the last success, so a failing key service
+    // isn't hit once per request either.
+    if (forceRefresh && Date.now() - jwksAttemptedAt < JWKS_MIN_REFETCH_MS) return cachedJwks;
+  }
+
+  jwksAttemptedAt = Date.now();
   try {
-    const response = await axios.get(UNITY_JWKS_URL);
-    cachedJWKS = response.data;
-    lastFetchTime = Date.now();
-
-    return cachedJWKS;
+    const response = await axios.get(UNITY_JWKS_URL, { timeout: REQUEST_TIMEOUT_MS });
+    cachedJwks = response.data as { keys: any[] };
+    jwksFetchedAt = Date.now();
+    return cachedJwks;
   } catch (error) {
     throw new Error('Failed to fetch JWKS from Unity identity service');
   }
 }
 
-const SPEND_COINS_URL: string = `https://cloud-code.services.api.unity.com/v1/projects/${process.env.UGS_PROJECT_ID}/scripts/SpendCoins`;
-const EARN_COINS_URL: string = `https://cloud-code.services.api.unity.com/v1/projects/${process.env.UGS_PROJECT_ID}/scripts/EarnCoins`;
-
-export async function spendCoins(accessToken, playerId, amount) {
-  const res = await axios.post(SPEND_COINS_URL,
-    { params: { playerId, amount } },
-    { headers: { 'Authorization': `Bearer ${accessToken}` } }
-  );
-  return res.data;
-}
-
-export async function earnCoins(accessToken, playerId, amount) {
-  const res = await axios.post(EARN_COINS_URL,
-    { params: { playerId, amount } },
-    { headers: { 'Authorization': `Bearer ${accessToken}` } }
-  );
-  return res.data;
-}
-
-export async function validateUnityToken(token: string) {
-  let decodedToken = jwt.decode(token, { complete: true });
-
-  let kid = decodedToken.header.kid;
-  const jwks = await getJWKS();
-
-  const key = jwks?.keys.find((k) => k.kid === kid);  
-  const publicKey = jwktopem(key);
-
-  // Pin the allowed algorithm explicitly rather than letting jwt.verify
-  // infer it from the token's own header — the classic JWT algorithm-
-  // confusion class of bug relies on exactly that inference. The key here
-  // is, by definition, public (served from Unity's JWKS), so only the
-  // signature algorithm needs pinning, not the key's secrecy.
-  const payload = jwt.verify(token, publicKey, { algorithms: ['RS256'] });
-
-  return payload.sub
-}
-
-async function getJWKS() {
-  const now = Date.now();
-
-
-  // If we have cached JWKS and it's not expired, use it
-  if (cachedJWKS && (now - lastFetchTime) < CACHE_DURATION) {
-    return cachedJWKS;
+// Returns the player id (the token's sub). Throws AuthError for anything the
+// caller got wrong (not a JWT, unknown key, bad signature or expired), and a
+// plain Error when Unity's key service can't be reached.
+export async function validateUnityToken(token: string): Promise<string> {
+  const decoded = typeof token === 'string' ? jwt.decode(token, { complete: true }) : null;
+  const kid = decoded?.header?.kid;
+  if (!kid) {
+    throw new AuthError('Not a Unity access token');
   }
 
-  // Otherwise, fetch fresh JWKS
-  return await fetchJWKS();
-}
+  // A key id that isn't in the cached set may just mean Unity rotated its
+  // keys, so look once more with a fresh copy before refusing the token.
+  let key = (await getJwks()).keys.find((k) => k.kid === kid);
+  if (!key) {
+    key = (await getJwks(true)).keys.find((k) => k.kid === kid);
+  }
+  if (!key) {
+    throw new AuthError('Unknown signing key');
+  }
 
-const EARN_EGGS_URL: string = `https://cloud-code.services.api.unity.com/v1/projects/${process.env.UGS_PROJECT_ID}/scripts/EarnEggs`;
-
-export async function earnEggs(accessToken, playerId, score) {
-  const res = await axios.post(EARN_EGGS_URL,
-    { params: { playerId, score } },
-    { headers: { 'Authorization': `Bearer ${accessToken}` } }
-  );
-  return res.data;
-}
-
-export async function grantCurrency(accessToken, playerId, currencyId, amount) {
-  const url = `https://economy.services.api.unity.com/v2/projects/${process.env.UGS_PROJECT_ID}/players/${playerId}/currencies/${currencyId}/increment`;
-  const res = await axios.post(url,
-    { amount },
-    { headers: { 'Authorization': `Bearer ${accessToken}` } }
-  );
-  return res.data;
-}
-
-const CHECK_LEVEL_UP_URL: string = `https://cloud-code.services.api.unity.com/v1/projects/${process.env.UGS_PROJECT_ID}/scripts/CheckLevelUp`;
-
-export async function checkLevelUp(accessToken, playerId, xpEarned) {
-  const res = await axios.post(CHECK_LEVEL_UP_URL,
-    { params: { playerId, xpEarned } },
-    { headers: { 'Authorization': `Bearer ${accessToken}` } }
-  );
-  return res.data;
+  try {
+    // Pin the allowed algorithm explicitly rather than letting jwt.verify
+    // infer it from the token's own header: the classic algorithm-confusion
+    // attack relies on that inference.
+    const payload = jwt.verify(token, createPublicKey({ key, format: 'jwk' }), { algorithms: ['RS256'] });
+    return payload.sub;
+  } catch (error) {
+    throw new AuthError('Invalid or expired token');
+  }
 }

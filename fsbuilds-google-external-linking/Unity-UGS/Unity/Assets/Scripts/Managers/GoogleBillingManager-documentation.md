@@ -1,104 +1,99 @@
-# GoogleBillingManager.cs — Documentation
+# Google Play billing in EggBlast
+
+> fsBuilds is intended as a reference example, not an actively maintained SDK or library. This build and the accompanying documentation reflect the FastSpring and Google Play APIs as of the publish date and may not account for later changes to either platform. Check the linked documentation for current behavior before building on it.
 
 ## Purpose
 
-This script generates a Google external transaction token immediately before a user is directed from the EggBlast Arena app to the FastSpring web checkout. The token is required by Google's External Content Links program to attribute the resulting purchase back to the app session.
+When a player taps Buy, the app works out which Google program applies to them and runs that program's flow. Whichever program it is, the flow ends in one of two places:
 
----
+- the **FastSpring checkout opens inside the app**, with Google's one-time external transaction token tagged onto the order, or
+- a **Google Play purchase** is verified with Google by the backend, granted, then consumed.
 
-## How it was written
-
-There is no Unity-specific documentation for this implementation. It was written by reading the source code of `ExternalBillingProgramClient.cs` directly from the Unity IAP package cache (`com.unity.purchasing`), which ships with Unity IAP 4.15+ and 5.2+. The logic follows the same sequence described in [Google's external content links integration guide](https://developer.android.com/google/play/billing/externalcontentlinks/integration), translated from Kotlin/Java into C# using Unity's wrapper class.
+The app remembers nothing about either. The FastSpring webhook grants the coins, reports the sale to Google (when the order carries a token, or otherwise under the player's most recent external content links click from the previous 24 hours) and reports any later refund.
 
 ---
 
 ## Structure
 
-The script follows the same `Singleton` pattern used throughout the existing project (`AuthManager`, `ShoppingManager`, etc.) so it can be accessed from anywhere in the scene without being attached to a specific GameObject.
+| File | Role |
+|---|---|
+| `Managers/ShoppingManager.cs` | The Buy buttons' entry point. Picks a flow from the player's Google Play country (`StoreRegion`), runs it, and shows the thank-you popup if the player paid through Google Play. |
+| `Managers/GoogleBillingManager.cs` | Owns one flow per way of buying and their shared lifecycle (create, drain callbacks every frame, dispose). A flow whose client fails to initialize is replaced by one that logs why and does nothing, so one broken path never takes the others down. |
+| `Managers/Checkout.cs` | The FastSpring side, the same for every flow: ask the backend (`/encode`) to sign the payload and tag the order with the token, build the store URL, open it. |
+| `Managers/StoreRegion.cs` | Country → which shop layout and flow (below). |
+| `Managers/Billing/PurchaseFlow.cs` | The shared vocabulary: `PurchaseFlow`, `PurchaseOutcome`, `SteeringToken`, `ICheckout`. |
+| `Managers/Billing/NativePlayFlow.cs` | Plain Google Play billing (the native Buy button, and the fallback for players no program covers). Also reads the Play country. |
+| `Managers/Billing/UserChoiceFlow.cs` | User choice billing: Google's choice screen, Google Play beside FastSpring. |
+| `Managers/Billing/BillingChoiceFlow.cs` | Billing Choice: Google's choice screen, Google Play beside FastSpring (UK, Australia, Japan). |
+| `Managers/Billing/ContentLinksFlow.cs` | External Content Links (US): Google's information dialog, then the FastSpring checkout. |
+| `Managers/Billing/AlternativeBillingOnlyFlow.cs` | Alternative billing without user choice: Google's information screen, then the FastSpring checkout, with no Google Play option. |
+| `Managers/Billing/ProgramCheck.cs` | What "did the program clear this player" can answer (`Ok`, `NotEligible`, `UserCanceled`, `Failed`), shared by the three program flows (`ContentLinksFlow`, `BillingChoiceFlow`, `AlternativeBillingOnlyFlow`). |
+| `Managers/Billing/PlayPurchase.cs` | What happens to any Google Play purchase after Google's dialog: backend verifies and grants, then consume. Written once. |
+| `Managers/Billing/BillingClientBase.cs` | What the Java-bridge clients share: building the client, the main-thread callback queue, country lookup, product lookup, consume, and the common listener proxies. |
+| `Managers/Billing/PlayBillingClient.cs`, `BillingChoiceClient.cs`, `AlternativeBillingClient.cs` | The three bridges to Google Play Billing Library. Each switches on its own billing program and adds that program's calls. |
+| `Managers/Billing/BillingConnection.cs` | Connects a client once, with a timeout, and lets a retry join an attempt still in flight. |
 
-**Important:** The class definition must be visible to the Unity Editor so the component can be attached to a GameObject in the scene. The platform-specific code (`ExternalBillingProgramClient`, `GoogleBillingResponseCode`, etc.) is guarded with `#if UNITY_ANDROID && !UNITY_EDITOR` **inside** the class, not wrapping the entire class. If the outer class definition is wrapped in a platform guard, it will be invisible in the Editor and cannot be added as a component.
+## Which flow a player gets
+
+| Google Play country | Surface (`StoreRegion`) | Flow |
+|---|---|---|
+| US | `ContentLinksAndNative` | `ContentLinksFlow` (web) and `NativePlayFlow` (native button) |
+| UK, Australia, Japan | `BillingChoice` | `BillingChoiceFlow` |
+| Ireland | `UserChoiceBilling` | `UserChoiceFlow` |
+| The rest of the EEA (29 countries) | `AlternativeBillingOnly` | `AlternativeBillingOnlyFlow` |
+| Anywhere else | `NativeOnly` | `NativePlayFlow` |
+
+Which program each country uses is the developer's decision: this build assigns each country exactly one program, chosen in Play Console and mirrored in the lists at the top of `StoreRegion` (this table is what the reference build assigns, not a recommendation). The table has to match what the app is enrolled in for each country. Each purchase still asks Google at tap time: the country is "can change and should not be cached", so the table only decides what to draw.
+
+`ContentLinksFlow`, `BillingChoiceFlow` and `AlternativeBillingOnlyFlow` each decide their route in one place (through `ProgramCheck`), so no path can send an ineligible player to the web store: the program clears the player -> in-app checkout with its token (billing choice: Google's choice screen); the program says "not for this player" -> Google Play billing; the player backed out or Google couldn't be reached -> nothing. "No token" never means "open the web checkout anyway".
 
 ---
 
-## The three steps it performs in order
+## Adding a flow
 
-1. **`StartConnection()`** — establishes a connection to the Google Play Billing service on the device. Must succeed before anything else can happen.
-
-2. **`IsBillingProgramAvailableAsync()`** — checks whether this specific user/device is eligible for external content links. Not all users will be — Google controls eligibility. If unavailable (`BillingUnavailable`), the store still opens but without a token. This is expected behavior when the app is not yet enrolled in Google's External Content Links program.
-
-3. **`CreateBillingProgramReportingDetailsAsync()`** — generates the external transaction token. Per Google's requirements, this must be called immediately before the user is sent to the external URL, and the token must never be cached or reused across sessions.
+Implement `PurchaseFlow.PurchaseAsync` and return a `PurchaseOutcome`. Get Google's token however the program requires, then hand off to `checkout.OpenInAppAsync(productId, token)`; or, if the player picked Google Play, to `PlayPurchase.GrantAndConsumeAsync`. Register it in `GoogleBillingManager.Awake` and route to it in `ShoppingManager.BuySingle`. Nothing else changes: the backend and the checkout are the same for every program.
 
 ---
 
-## Platform guard placement
+## Platform guards
 
-The platform-specific fields and methods (`ExternalBillingProgramClient`, `ConnectAsync`, `Awake`, `OnDestroy`) are wrapped in `#if UNITY_ANDROID && !UNITY_EDITOR`. The `GetExternalTransactionToken()` method is always present but returns `null` on non-Android platforms via an `#else` branch. This allows the component to be attached in the Unity Editor while ensuring Android-only code never runs in the Editor or on iOS.
+The flows and clients use Android-only types, so they are wrapped in `#if UNITY_ANDROID && !UNITY_EDITOR`. `GoogleBillingManager` itself is always compiled, so it can be attached in the Editor; there the Google flows are replaced by `UnavailableFlow`, and the places of `ContentLinksFlow` and `AlternativeBillingOnlyFlow` are taken by `DirectCheckoutFlow`, which opens the web checkout with no token so the shop can be tried.
 
----
+**The Editor's own compile skips every guarded file.** A clean compile in the Editor says nothing about the Google Play code. To compile it the way an Android build does, without building anything, use **Tools → Compile Android Player Scripts** (`Editor/CompileCheck.cs`), or `-executeMethod Editor.CompileCheck.Android` in batch mode.
 
 ## Namespace notes
 
-`GoogleBillingResponseCode` is defined in `UnityEngine.Purchasing.Models` — not `UnityEngine.Purchasing.GoogleBilling.Models` as might be assumed from the file location. Using the wrong namespace will cause a compile error. The correct using statement is:
+`GoogleBillingResponseCode` is defined in `UnityEngine.Purchasing.Models`, not `UnityEngine.Purchasing.GoogleBilling.Models` as the file location suggests. The wrong namespace is a compile error:
 
 ```csharp
 using UnityEngine.Purchasing.Models;
 ```
 
----
-
 ## Assembly references required
 
-`GoogleBillingManager.cs` requires two Unity IAP assembly references in `Main.asmdef`:
+`Main.asmdef` needs two Unity IAP assembly references (their GUIDs are in the `.meta` files beside the `.asmdef` files in the package cache):
 
 | Assembly | GUID |
 |---|---|
 | `Unity.Purchasing.Stores` | `08d1c582746949b40ba6a45cdb776bdf` |
 | `Unity.Purchasing` | `60bfecf5cb232594891bc622f40d6bed` |
 
-These GUIDs can be found in the `.meta` files alongside the corresponding `.asmdef` files in the Unity IAP package cache.
-
----
-
 ## Scene setup
 
-The `GoogleBillingManager` script must be attached to a GameObject in the scene (under the `Systems` hierarchy alongside `AuthManager`, `ShoppingManager`, etc.). Because the class definition is always visible to the Editor (platform guard is inside the class, not outside), it can be added via **Add Component** in the Inspector.
-
----
-
-## What varies per implementation
-
-Nothing in this script is hardcoded to EggBlast Arena specifically. However, a developer adapting this for another app would need to:
-
-- Ensure Unity IAP 4.15+ or 5.2+ is installed (the `ExternalBillingProgramClient` class does not exist in earlier versions)
-- Ensure the app is enrolled in Google's External Content Links program in the Play Console — without enrollment, `IsBillingProgramAvailableAsync()` returns `BillingUnavailable` and no token is generated
-- Decide how to handle the `null` return case — this implementation logs a warning and proceeds without a token, meaning the store opens but Google attribution won't fire. A stricter implementation could block the store from opening entirely if no token is generated
-
----
-
-## What calls this script
-
-`ShoppingManager.cs` calls `GoogleBillingManager.Instance.GetExternalTransactionToken()` before constructing the FastSpring URL. If a token is returned, it is appended to the URL as `&externalTransactionToken=TOKEN`. If null is returned (editor, iOS, billing unavailable, or token generation failed), the URL is built without it and the store opens normally.
+`GoogleBillingManager` must be attached to a GameObject in the scene, under the `Systems` hierarchy beside `AuthManager` and `ShoppingManager`.
 
 ---
 
 ## Dependencies
 
-| Dependency | Version | Notes |
-|---|---|---|
-| Unity IAP (`com.unity.purchasing`) | 5.3.1 (tested) | Required for `ExternalBillingProgramClient`; class added in 4.15+ / 5.2+ |
-| Google Play Billing Library | 8.2.1+ | Bundled with Unity IAP, no separate install needed |
-| Google External Content Links enrollment | N/A | Must be completed in Play Console before tokens will be issued; without it, `BillingUnavailable` is returned |
-
----
-
-## Expected behavior before Play Console enrollment
-
-When the app is sideloaded for testing (not distributed via Play Console) or before the External Content Links program enrollment is approved, `IsBillingProgramAvailableAsync()` returns `BillingUnavailable`. This is expected and non-blocking — the store opens without a steering token. Full token generation requires the app to be enrolled in the program via Play Console.
-
----
+| Dependency | Notes |
+|---|---|
+| Unity IAP (`com.unity.purchasing`) 5.2+ | Only for `ExternalBillingProgramClient` (external content links) and the response types. The other programs are reached through `BillingClientBase`'s Java bridge, because Unity IAP has no C# wrapper for them. |
+| Google Play Billing Library | See `mainTemplate.gradle`; billing choice needs 9.1+ (8.3.0 threw on construction). |
+| Play Console enrollment | Each program, per country. Without it Google answers `BillingUnavailable` or shows its standard purchase screen with no choice. |
 
 ## Reference links
 
-- [Google External Content Links integration guide](https://developer.android.com/google/play/billing/externalcontentlinks/integration)
-- [Unity IAP changelog — ExternalBillingProgramClient added in 4.15 / 5.2](https://docs.unity3d.com/Packages/com.unity.purchasing@5.2/changelog/CHANGELOG.html)
-- [ExternalBillingProgramClient source](Unity-UGS/Unity/Library/PackageCache/com.unity.purchasing@b69b97f74d28/Runtime/Stores/Android/GooglePlay/AAR/Models/ExternalBillingProgramClient.cs)
+- [External Content Links integration guide](https://developer.android.com/google/play/billing/externalcontentlinks/integration)
+- [Billing Choice integration guide](https://developer.android.com/google/play/billing/billingchoice/integration)
+- [Alternative billing without user choice, in-app](https://developer.android.com/google/play/billing/alternative/alternative-billing-without-user-choice-in-app)

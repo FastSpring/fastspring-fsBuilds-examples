@@ -1,0 +1,7 @@
+# Generate your own key pair. Never commit the private key.
+
+# 1. Private key. Keep it on your backend (the PEM_PRIVATE_KEY variable).
+openssl genrsa -out privatekey.pem 2048
+
+# 2. Public certificate. Upload it to FastSpring under Developer Tools > Store Builder Library.
+openssl req -new -x509 -key privatekey.pem -out publiccert.pem -days 3650 -subj "/CN=fastspring"

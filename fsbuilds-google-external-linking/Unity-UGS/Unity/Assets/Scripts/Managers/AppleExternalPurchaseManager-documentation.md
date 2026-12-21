@@ -1,5 +1,7 @@
 # AppleExternalPurchaseManager.cs — Documentation
 
+> **Apple support is separate from the Google programs in this repo.** It is still in development, Apple has its own programs and rules, and this document may be out of date. We will update it as Apple's rules settle.
+
 ## Purpose
 
 This script generates an Apple external purchase token immediately before a user is

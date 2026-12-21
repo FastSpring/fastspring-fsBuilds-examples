@@ -12,7 +12,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 4ea29ff24e526454aaccb30238694a9e, type: 3}
   m_Name: StoreConfig
   m_EditorClassIdentifier: 
-  backendBaseUrl: https://eggblastgooglesteering-production.up.railway.app
-  storeBaseUrl: https://eggblastgooglesteering-production.up.railway.app
+  backendBaseUrl: http://localhost:8080
+  storeBaseUrl: http://localhost:8080
   returnUrl: fastspring://shop-return
-  purchaseCreatorEndpoint: https://eggblastgooglesteering-production.up.railway.app/encode
+  purchaseCreatorEndpoint: http://localhost:8080/encode

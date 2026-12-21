@@ -1,17 +1,21 @@
+import 'dotenv/config';
 import express from 'express';
-import dotenv from 'dotenv';
 import { handler as encodeHandler } from './app/handler/encode';
+import { handler as linkFollowedHandler } from './app/handler/linkFollowed';
+import { handler as storeLinkHandler } from './app/handler/storeLink';
 import { handler as webhookHandler } from './app/handler/webhook';
 import * as ugs from './app/utils/ugs';
 import * as db from './app/utils/db';
-import { reportTransactionToGoogle, getGoogleAuth, PACKAGE_NAME } from './app/utils/google';
+import { getGoogleAuth, getPackageName } from './app/utils/google';
 import * as apple from './app/utils/apple';
+import { checkBearerApiKey } from './app/utils/apiKey';
 import { google } from 'googleapis';
 import crypto from 'crypto';
-
-dotenv.config();
+import { AuthError, describeError, isOutcomeUnknown } from './app/utils/errors';
 
 const app = express();
+// No reason to tell every caller which framework answers.
+app.disable('x-powered-by');
 app.use(express.json({
   // Captures the exact raw bytes of the request body before JSON parsing.
   // /webhook needs these to verify FastSpring's HMAC signature — re-
@@ -22,18 +26,48 @@ app.use(express.json({
   }
 }));
 
-// Log every incoming request so Railway logs show whether the app/store page
+// Express 5 leaves req.body undefined when a request has no JSON body, which
+// would turn a malformed request into a TypeError (a 500) in every handler.
+app.use((req, _res, next) => {
+  req.body ??= {};
+  next();
+});
+
+// Log every incoming request so Vercel runtime logs show whether the app/store page
 // reached the server at all during a test run
 app.use((req, _res, next) => {
   console.log(`[request] ${req.method} ${req.path}`);
   next();
 });
 
-app.use(express.static('./WebCode'));
+// Vercel ignores express.static() and serves public/** from its CDN itself;
+// this only matters when running locally with `npm start`.
+app.use(express.static('./public'));
 
-// DEVELOPMENT/DEBUGGING: Version endpoint to verify Railway deployment
-// Not required for production — can be removed
-app.get('/version', (_req, res) => res.json({ version: '2.0', errorLogging: true }));
+// On Vercel, public/index.html is served at /index.html but "/" is answered by
+// this function, which has no route for it ("Cannot GET /"). The app opens the
+// checkout at the bare store URL with a query string (Checkout.cs builds
+// storeBaseUrl + "?product=..."), so send "/" to the page, keeping the query
+// string exactly as it came (securePayload and secureKey are URL-encoded).
+// Locally, express.static above already serves index.html at "/" first. A
+// vercel.json rewrite from "/" to "/index.html" was tried and had no effect
+// with the Express preset.
+app.get('/', (req, res) => {
+  const queryStart = req.originalUrl.indexOf('?');
+  const query = queryStart >= 0 ? req.originalUrl.slice(queryStart) : '';
+  res.redirect(302, `/index.html${query}`);
+});
+
+// Deploy check: 200 only when the database answers.
+app.get('/health', async (_req, res) => {
+  try {
+    await db.checkDatabase();
+    res.json({ ok: true });
+  } catch (error) {
+    console.error(`[health] Database check failed: ${describeError(error)}`);
+    res.status(503).json({ ok: false });
+  }
+});
 
 // /spend, /earn, /earnEggs, and /checkLevelUp all trust a raw client-
 // reported integer with no server-side game state to validate it against
@@ -65,6 +99,17 @@ function parsePlausibleAmount(value: unknown, max: number): number | null {
   return value;
 }
 
+// A bad token is the caller's problem (401). Anything else is a server fault:
+// log what is safe to log and give the client nothing about the internals.
+function sendServerError(res: express.Response, tag: string, error: unknown) {
+  if (error instanceof AuthError) {
+    return res.status(401).json({ success: false, reason: error.message });
+  }
+
+  console.error(`[${tag}] Server error: ${describeError(error)}`);
+  return res.status(500).json({ success: false, reason: 'Internal server error' });
+}
+
 app.post('/encode', async (req, res) => {
   try {
     const result = await encodeHandler({
@@ -73,8 +118,36 @@ app.post('/encode', async (req, res) => {
     });
     res.status(result.statusCode).json(JSON.parse(result.body));
   } catch (error) {
-    console.error('[encode] Server error:', error);
-    res.status(500).json({ error: String(error) });
+    sendServerError(res, 'encode', error);
+  }
+});
+
+// Billing Choice: the player picked the FastSpring option on Google's choice
+// screen, which starts the 24-hour window. See app/handler/linkFollowed.ts.
+app.post('/linkFollowed', async (req, res) => {
+  try {
+    const result = await linkFollowedHandler({
+      headers: { Authorization: req.headers.authorization },
+      body: JSON.stringify(req.body)
+    });
+    res.status(result.statusCode).json(JSON.parse(result.body));
+  } catch (error) {
+    sendServerError(res, 'linkFollowed', error);
+  }
+});
+
+// A store link signed for one player, for an email or a message the game itself
+// doesn't send. Called by a trusted server with STORE_LINK_API_KEY; off until
+// that variable is set. See app/handler/storeLink.ts.
+app.post('/storeLink', async (req, res) => {
+  try {
+    const result = await storeLinkHandler({
+      headers: { Authorization: req.headers.authorization },
+      body: JSON.stringify(req.body)
+    });
+    res.status(result.statusCode).json(JSON.parse(result.body));
+  } catch (error) {
+    sendServerError(res, 'storeLink', error);
   }
 });
 
@@ -93,8 +166,7 @@ app.post('/spend', async (req, res) => {
 
     res.status(200).json({ success: true, result });
   } catch (error) {
-    console.error('[spend] Server error:', error);
-    res.status(500).json({ error: String(error) });
+    sendServerError(res, 'spend', error);
   }
 });
 
@@ -113,8 +185,7 @@ app.post('/earn', async (req, res) => {
 
     res.status(200).json({ success: true, result });
   } catch (error) {
-    console.error('[earn] Server error:', error);
-    res.status(500).json({ error: String(error) });
+    sendServerError(res, 'earn', error);
   }
 });
 
@@ -133,8 +204,7 @@ app.post('/earnEggs', async (req, res) => {
 
     res.status(200).json({ success: true, result });
   } catch (error) {
-    console.error('[earnEggs] Server error:', error);
-    res.status(500).json({ error: String(error) });
+    sendServerError(res, 'earnEggs', error);
   }
 });
 
@@ -147,8 +217,7 @@ app.post('/webhook', async (req, res) => {
     });
     res.status(result.statusCode).json(JSON.parse(result.body));
   } catch (error) {
-    console.error('[webhook] Server error:', error);
-    res.status(500).json({ error: String(error) });
+    sendServerError(res, 'webhook', error);
   }
 });
 
@@ -167,29 +236,116 @@ app.post('/checkLevelUp', async (req, res) => {
 
     res.status(200).json({ success: true, result });
   } catch (error) {
-    console.error('[checkLevelUp] Server error:', error);
-    res.status(500).json({ error: String(error) });
+    sendServerError(res, 'checkLevelUp', error);
   }
 });
 
-// The webhook (app/handler/webhook.ts) is now the primary trigger — it
-// reports to Google immediately once it has real order data, which is the
-// common case. This endpoint is the fallback for whatever's left: the
-// webhook hasn't landed yet, or it landed but the report attempt itself
-// failed. A short retry covers the first case; "usually" isn't good enough
-// to build the whole system on, but as a fallback rather than the only path,
-// 3 attempts x 1.5s is a reasonable wait before telling the client to come
-// back later rather than blocking on it.
-async function getGoogleTransactionRecordWithRetry(token: string, attempts = 3, delayMs = 1500) {
-  for (let i = 0; i < attempts; i++) {
-    const record = await db.getGoogleTransactionRecord(token);
-    if (record) return record;
-    if (i < attempts - 1) {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+// The one source of truth for what each Google Play productId grants —
+// also what makes an unrecognized productId a hard error below instead of
+// a silent no-op grant.
+//
+// A grant is either a fixed currency amount, or a UGS virtual purchase — the
+// same one the FastSpring webhook runs for the matching web product (it
+// upper-cases the FastSpring SKU: coinpack-150 -> COINPACK-150). Using the
+// virtual purchase for the native products means a Google Play purchase gives
+// exactly what the web checkout gives, with no second copy of the amounts to
+// keep in step. Play product IDs can't be assumed to allow hyphens, so the
+// Play product is the underscore form of the FastSpring SKU (coinpack_150).
+type GoogleProductGrant =
+  | { currencyId: string; amount: number }
+  | { virtualPurchaseId: string };
+
+const GOOGLE_PRODUCT_GRANTS: Record<string, GoogleProductGrant> = {
+  coinpack_1_150: { virtualPurchaseId: 'COINPACK-150' }, // coinpack_150 was deleted and Play won't reuse an ID
+  coinpack_200: { virtualPurchaseId: 'COINPACK-200' },
+  coinpack_500: { virtualPurchaseId: 'COINPACK-500' },
+  coinpack_100: { currencyId: 'COINS', amount: 100 },
+  uncommoneggs_10: { currencyId: 'UNCOMMON_EGG', amount: 10 },
+  rareeggs_10: { currencyId: 'RARE_EGG', amount: 10 },
+  legendaryeggs_10: { currencyId: 'LEGENDARY_EGG', amount: 10 }
+};
+
+app.post('/validateGooglePurchase', async (req, res) => {
+  try {
+    const token = req.headers.authorization;
+    const { productId, purchaseToken } = req.body;
+
+    if (!token || typeof productId !== 'string' || typeof purchaseToken !== 'string' || !purchaseToken) {
+      return res.status(400).json({ success: false, reason: 'Missing required fields' });
     }
+
+    // hasOwn, so a productId like "constructor" can't resolve to something
+    // inherited from Object.prototype.
+    if (!Object.hasOwn(GOOGLE_PRODUCT_GRANTS, productId)) {
+      return res.status(400).json({ success: false, reason: `Unrecognized productId: ${productId}` });
+    }
+    const grant = GOOGLE_PRODUCT_GRANTS[productId];
+
+    // Validate UGS token
+    const playerId = await ugs.validateUnityToken(token);
+
+    // Validate Google Play purchase — reuses the same cached, already-
+    // authenticated client as the webhook's Google reporting (see
+    // app/utils/google.ts), instead of a second GoogleAuth instance
+    // re-authenticating from scratch here too.
+    const auth = getGoogleAuth();
+    const androidPublisher = google.androidpublisher({ version: 'v3', auth });
+    const purchaseInfo = await androidPublisher.purchases.products.get({
+      packageName: getPackageName(),
+      productId,
+      token: purchaseToken
+    }, { timeout: 15000 });
+
+    if (purchaseInfo.data.purchaseState !== 0) {
+      return res.status(400).json({ success: false, reason: 'Purchase not valid' });
+    }
+
+    // Claim the purchase token before granting anything — the claim is the
+    // race-safe guard against the same purchaseToken being resubmitted
+    // concurrently, since Google's own validation above just confirms the
+    // token is real, not that it hasn't already been redeemed here. Claiming
+    // does NOT mean granted, though: a claim only moves to 'granted' after
+    // the currency grant below actually succeeds, and moves to 'failed' (so
+    // a later retry with the same token can reclaim and retry the grant)
+    // if it doesn't. Marking the token used before confirming the grant
+    // succeeded used to mean a UGS failure here permanently consumed a real
+    // Google payment with no currency ever given and no way to recover it.
+    const claim = await db.claimGooglePlayPurchaseForGrant(purchaseToken, playerId, productId);
+    if (claim === 'already_granted') {
+      return res.status(200).json({ success: true, result: { alreadyGranted: true } });
+    }
+    if (claim === 'already_pending') {
+      return res.status(202).json({ success: false, reason: 'Purchase is already being processed — try again shortly' });
+    }
+
+    let result;
+    try {
+      const serviceToken = await ugs.tokenExchange();
+      result = 'virtualPurchaseId' in grant
+        ? await ugs.virtualPurchase(serviceToken.accessToken, playerId, grant.virtualPurchaseId)
+        : await ugs.grantCurrency(serviceToken.accessToken, playerId, grant.currencyId, grant.amount);
+    } catch (grantError) {
+      // As in the webhook: a Unity error means the grant did not happen, but a
+      // timeout means it may have, so that claim is left pending until it goes stale.
+      if (!isOutcomeUnknown(grantError)) {
+        try {
+          await db.markGooglePlayPurchaseFailed(purchaseToken);
+        } catch (markError) {
+          console.error(`[validateGooglePurchase] Could not mark the purchase failed: ${describeError(markError)}`);
+        }
+      }
+      throw grantError;
+    }
+
+    // Outside the try on purpose: if only this bookkeeping write fails, the
+    // coins were already given, so the row must not be flipped to 'failed'
+    // (a retry would then grant a second time).
+    await db.markGooglePlayPurchaseGranted(purchaseToken);
+    res.status(200).json({ success: true, result });
+  } catch (error) {
+    sendServerError(res, 'validateGooglePurchase', error);
   }
-  return null;
-}
+});
 
 // Records the moment a player taps through Apple's disclosure notice, before
 // they're sent to the web checkout. Apple's 7-day link-out commission window
@@ -215,129 +371,6 @@ app.post('/recordExternalPurchaseTap', async (req, res) => {
   }
 });
 
-app.post('/reportTransaction', async (req, res) => {
-  try {
-    const token = req.headers.authorization;
-    const { externalTransactionToken } = req.body;
-
-    if (!token || !externalTransactionToken) {
-      return res.status(400).json({ success: false, reason: 'Missing required fields' });
-    }
-
-    // Only used to confirm the token is a legitimate signed Unity token —
-    // the lookup below is keyed by externalTransactionToken alone (a
-    // Postgres primary key, globally unique), not by player, so the
-    // playerId this returns isn't needed further.
-    await ugs.validateUnityToken(token);
-
-    const record = await getGoogleTransactionRecordWithRetry(externalTransactionToken);
-    if (!record) {
-      // Not a failure — the webhook likely just hasn't landed yet. 202 tells
-      // the client "try again shortly," not "something is wrong."
-      return res.status(202).json({ success: false, reason: 'Order not yet recorded — the order.completed webhook may not have arrived yet' });
-    }
-
-    if (record.reported_at) {
-      // Already reported — almost always by the webhook itself, immediately
-      // after it saved this record. Nothing left to do.
-      return res.status(200).json({ success: true, result: { alreadyReported: true } });
-    }
-
-    // The record exists but the webhook's own report attempt hasn't
-    // happened yet or failed — report it now, using the same stable
-    // FastSpring order id the webhook would have used, so this stays safe
-    // even if both paths end up racing.
-    const result = await reportTransactionToGoogle(db.toGoogleTransactionReport(externalTransactionToken, record));
-
-    if (!result.ok) {
-      return res.status(result.status).json({ success: false, error: result.data });
-    }
-
-    await db.markGoogleTransactionReported(externalTransactionToken);
-
-    res.status(200).json({ success: true, result: result.data });
-  } catch (error: any) {
-    console.error('[reportTransaction] Server error:', error.message);
-    console.error('[reportTransaction] Error details:', JSON.stringify(error?.response?.data || {}, null, 2));
-    res.status(500).json({ error: String(error) });
-  }
-});
-
-// The one source of truth for what each Google Play productId grants —
-// also what makes an unrecognized productId a hard error below instead of
-// a silent no-op grant.
-const GOOGLE_PRODUCT_GRANTS: Record<string, { currencyId: string; amount: number }> = {
-  coinpack_100: { currencyId: 'COINS', amount: 100 },
-  uncommoneggs_10: { currencyId: 'UNCOMMON_EGG', amount: 10 },
-  rareeggs_10: { currencyId: 'RARE_EGG', amount: 10 },
-  legendaryeggs_10: { currencyId: 'LEGENDARY_EGG', amount: 10 }
-};
-
-app.post('/validateGooglePurchase', async (req, res) => {
-  try {
-    const token = req.headers.authorization;
-    const { productId, purchaseToken } = req.body;
-
-    if (!token || !productId || !purchaseToken) {
-      return res.status(400).json({ success: false, reason: 'Missing required fields' });
-    }
-
-    const grant = GOOGLE_PRODUCT_GRANTS[productId];
-    if (!grant) {
-      return res.status(400).json({ success: false, reason: `Unrecognized productId: ${productId}` });
-    }
-
-    // Validate UGS token
-    const playerId = await ugs.validateUnityToken(token);
-
-    // Validate Google Play purchase — reuses the same cached, already-
-    // authenticated client as /reportTransaction and the webhook's Google
-    // reporting (see app/utils/google.ts), instead of a second GoogleAuth
-    // instance re-authenticating from scratch here too.
-    const auth = getGoogleAuth();
-    const androidPublisher = google.androidpublisher({ version: 'v3', auth });
-    const purchaseInfo = await androidPublisher.purchases.products.get({
-      packageName: PACKAGE_NAME,
-      productId,
-      token: purchaseToken
-    });
-
-    if (purchaseInfo.data.purchaseState !== 0) {
-      return res.status(400).json({ success: false, reason: 'Purchase not valid' });
-    }
-
-    // Claim the purchase token before granting anything — the claim is the
-    // race-safe guard against the same purchaseToken being resubmitted
-    // concurrently, since Google's own validation above just confirms the
-    // token is real, not that it hasn't already been redeemed here. Claiming
-    // does NOT mean granted, though: a claim only moves to 'granted' after
-    // the currency grant below actually succeeds, and moves to 'failed' (so
-    // a later retry with the same token can reclaim and retry the grant)
-    // if it doesn't. Marking the token used before confirming the grant
-    // succeeded used to mean a UGS failure here permanently consumed a real
-    // Google payment with no currency ever given and no way to recover it.
-    const claim = await db.claimGooglePlayPurchaseForGrant(purchaseToken, playerId, productId);
-    if (claim === 'already_granted') {
-      return res.status(200).json({ success: true, result: { alreadyGranted: true } });
-    }
-    if (claim === 'already_pending') {
-      return res.status(202).json({ success: false, reason: 'Purchase is already being processed — try again shortly' });
-    }
-
-    try {
-      const serviceToken = await ugs.tokenExchange();
-      const result = await ugs.grantCurrency(serviceToken.accessToken, playerId, grant.currencyId, grant.amount);
-      await db.markGooglePlayPurchaseGranted(purchaseToken);
-      res.status(200).json({ success: true, result });
-    } catch (grantError) {
-      await db.markGooglePlayPurchaseFailed(purchaseToken);
-      throw grantError;
-    }
-  } catch (error) {
-    console.error('[validateGooglePurchase] Server error:', error);
-    res.status(500).json({ error: String(error) });
-  }
-});
 
 // Validates a real native Apple In-App Purchase (v1 iOS compliance path — no
 // External Purchase entitlement yet, so real StoreKit IAP is required). The
@@ -410,7 +443,21 @@ app.post('/validateApplePurchase', async (req, res) => {
 // order reports the sale once, against the SERVICES token, with the
 // ACQUISITION token reported alongside as NO_LINE_ITEM — not as two
 // independent LINE_ITEM reports of the same sale.
-app.post('/reportExternalPurchases', async (_req, res) => {
+//
+// Called by a trusted scheduler with EXTERNAL_PURCHASE_REPORT_API_KEY as a Bearer
+// key. Until that variable is set the route is off (503), so the work can't be
+// started by anyone who finds the URL. The in-process timer off Vercel doesn't go
+// through here.
+app.post('/reportExternalPurchases', async (req, res) => {
+  const access = checkBearerApiKey(
+    req.headers.authorization,
+    process.env.EXTERNAL_PURCHASE_REPORT_API_KEY,
+    'Apple reporting trigger is not enabled'
+  );
+  if (!access.ok) {
+    return res.status(access.status).json({ success: false, reason: access.reason });
+  }
+
   try {
     const result = await runReportExternalPurchases();
     res.status(200).json({ success: true, ...result });
@@ -580,20 +627,24 @@ function startExternalPurchaseReportingScheduler() {
   setTimeout(runOnce, 30_000);
 }
 
-const PORT = process.env.PORT || 8080;
-app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
-  startExternalPurchaseReportingScheduler();
+
+// A malformed or oversized body is rejected by express.json before any route runs; answer
+// it as JSON like every other failure instead of Express's default HTML page.
+app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const status = typeof error?.status === 'number' && error.status >= 400 && error.status < 500 ? error.status : 500;
+  if (status === 500) console.error(`[Server] Unhandled error: ${describeError(error)}`);
+  res.status(status).json({ success: false, reason: status === 500 ? 'Internal server error' : 'Bad request' });
 });
 
-// DEVELOPMENT/DEBUGGING: Startup error handlers for Railway debugging
-// Not required for production but recommended for visibility
-process.on('uncaughtException', (error) => {
-  console.error('[Server] Uncaught exception:', error);
-  process.exit(1);
-});
+// Vercel runs the exported app as a function; it must not also bind a port.
+if (!process.env.VERCEL) {
+  const PORT = process.env.PORT || 8080;
+  app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+    // A timer needs a long-running process, so it is not started on Vercel, where
+    // POST /reportExternalPurchases is the way to run the Apple reporting.
+    startExternalPurchaseReportingScheduler();
+  });
+}
 
-process.on('unhandledRejection', (reason) => {
-  console.error('[Server] Unhandled rejection:', reason);
-  process.exit(1);
-});
+export default app;

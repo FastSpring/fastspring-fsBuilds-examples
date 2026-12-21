@@ -1,313 +1,186 @@
 using System;
-using System.Text;
-using System.Threading.Tasks;
-using Providers;
+using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.Networking;
 using Utils;
 
 namespace Managers
 {
+    /// <summary>
+    /// What the shop's Buy buttons do. A tap picks a purchase flow (see
+    /// GoogleBillingManager) from the player's Google Play country, runs it, and
+    /// shows the thank-you popup if the player paid through Google Play. Every
+    /// other path ends in the FastSpring checkout, whose return (DeeplinkHandler)
+    /// shows the same popup.
+    /// </summary>
     public class ShoppingManager : Singleton<ShoppingManager>
     {
+        private const int k_BalancePollTimeoutMs = 15000;
+
         [SerializeField] private StoreConfig storeConfig;
-        [SerializeField] private ShopConfig shopProviderMode;
+
+        [Tooltip("Only used where there is no Google Play (the Editor, iOS): the store country to pretend to be in, so every shop layout can be tried.")]
+        [SerializeField] private string testStoreCountry = "US";
+
+        private const string k_FailedMessage = "Couldn't start the purchase. Please try again.";
+        private const string k_PendingMessage = "Your payment is pending. Your coins arrive when it completes.";
+
+        private Checkout m_Checkout;
+        private PurchaseStatus m_Status;
+
+        // A purchase can legitimately take a while (the player sits on Google's
+        // screen), but no call may hold the shop shut for good: past this, a tap
+        // starts a new purchase even if the last one never reported back.
+        private const float k_MaxPurchaseSeconds = 180f;
+
+        // Set while a purchase is in progress, so a second tap can't start another
+        // Google dialog on top of the first.
+        private bool m_PurchaseInFlight;
+        private float m_PurchaseStartedAt;
+        // Which purchase owns m_PurchaseInFlight, so one the watchdog gave up on
+        // can't clear the guard of the purchase that replaced it.
+        private int m_PurchaseId;
 
         protected override void Awake()
         {
             base.Awake();
             storeConfig?.MakeCurrent();
+            m_Checkout = new Checkout(storeConfig);
         }
 
-        public async void OpenStore(string productId)
+        // Reads the player's Google Play country on load and again whenever the
+        // app returns to the foreground (Google says the country can change),
+        // which StoreRegion turns into what the shop shows. This is only about
+        // what to draw: each purchase still checks with Google when it starts.
+        private void Start()
         {
+            StoreRegion.TestCountry = testStoreCountry;
+            _ = StoreRegion.RefreshAsync();
+        }
+
+        private void OnApplicationFocus(bool hasFocus)
+        {
+            if (hasFocus) _ = StoreRegion.RefreshAsync();
+        }
+
+        /// <summary>
+        /// The one Buy button: what it does depends on the player's Google Play
+        /// country (see StoreRegion), and each country has exactly one program. Billing
+        /// Choice (UK, Australia, Japan) and user choice billing (Ireland) show Google's own choice
+        /// screen. The US, and the rest of the EEA
+        /// (alternative billing only), go straight to the FastSpring checkout after
+        /// Google's information screen. Everywhere else it is the native Google Play purchase.
+        /// </summary>
+        public void BuySingle(string productId)
+        {
+            var billing = GoogleBillingManager.Instance;
+            switch (StoreRegion.Surface)
+            {
+                case PurchaseSurface.BillingChoice:
+                    Buy(productId, billing.BillingChoice);
+                    break;
+                case PurchaseSurface.UserChoiceBilling:
+                    Buy(productId, billing.UserChoice);
+                    break;
+                case PurchaseSurface.AlternativeBillingOnly:
+                    Buy(productId, billing.AlternativeBillingOnly);
+                    break;
+                case PurchaseSurface.ContentLinksAndNative:
+                    Buy(productId, billing.ContentLinks);
+                    break;
+                default:
+                    Buy(productId, billing.Native);
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// The native Google Play Buy button, and where a player no Google program
+        /// covers ends up. Pays through Google Play Billing, then the backend
+        /// (/validateGooglePurchase) verifies the purchase with Google and grants
+        /// exactly what the matching FastSpring product grants.
+        ///
+        /// Not offered where alternative billing only is the program: it means no
+        /// Google Play Billing there.
+        /// </summary>
+        public void BuyNative(string productId)
+        {
+            if (StoreRegion.Surface == PurchaseSurface.AlternativeBillingOnly)
+            {
+                Debug.LogWarning($"[ShoppingManager] \"{productId}\": Google Play Billing isn't offered where alternative billing only is the program.");
+                return;
+            }
+
+            Buy(productId, GoogleBillingManager.Instance.Native);
+        }
+
+        /// <summary>"Buy on the web" (US): the External Content Links flow, with a live check against Google first.</summary>
+        public void OpenStore(string productId)
+        {
+            Buy(productId, GoogleBillingManager.Instance.ContentLinks);
+        }
+
+        private async void Buy(string productId, PurchaseFlow flow)
+        {
+            if (m_PurchaseInFlight)
+            {
+                if (Time.realtimeSinceStartup - m_PurchaseStartedAt < k_MaxPurchaseSeconds) return;
+                Debug.LogWarning("[ShoppingManager] The previous purchase never reported back; starting a new one.");
+            }
+            m_PurchaseInFlight = true;
+            m_PurchaseStartedAt = Time.realtimeSinceStartup;
+            var purchaseId = ++m_PurchaseId;
+
+            if (m_Status == null) m_Status = PurchaseStatus.Create();
+            m_Status.ShowWorking();
+
             try
             {
-                string googleExternalTransactionToken = null;
+                var economy = EconomyManager.Instance;
+                var balanceBefore = economy != null ? economy.GetBalance() : 0;
 
-#if UNITY_ANDROID && !UNITY_EDITOR
-                // Fetched (and about to be tagged onto the order) before /encode
-                // is called, not after — the token needs to already be in
-                // FastSpring's order tags for the order.completed webhook to
-                // record real transaction data against it (see webhook.ts).
-                // GetExternalTransactionToken also needs *a* URL to show in
-                // Google's required dialog before the token is issued; the
-                // final URL (with the encrypted payload) isn't built yet at
-                // this point, so a provisional one identifying the
-                // destination/product is used here instead — the actual
-                // navigation below always uses the real, complete URL
-                // regardless of what was shown in the dialog.
-                var provisionalUrl = $"{storeConfig.storeBaseUrl}?product={productId}";
-                googleExternalTransactionToken = await GoogleBillingManager.Instance.GetExternalTransactionToken(provisionalUrl);
-#endif
+                var outcome = await flow.PurchaseAsync(new PurchaseRequest(productId, PlayProductIdFor(productId)), m_Checkout);
 
-                string[] externalPurchaseTokens = null;
-                string[] externalPurchaseTokenTypes = null;
+                // The wait is over whichever way it ended; what follows is a message or the coins.
+                if (purchaseId == m_PurchaseId) m_Status.HideWorking();
 
-#if UNITY_IOS && !UNITY_EDITOR
-                // No External Purchase entitlement yet — App Review requires real
-                // native IAP for digital currency until Apple grants one, there's
-                // no third option. This check flips to the steering path below
-                // automatically the moment Apple grants the entitlement; nothing
-                // here needs to change at that point. Note: productId has to be a
-                // native App Store Connect product id (e.g. "coinpack-150") on
-                // this path, not a FastSpring-only catalog id — whichever button
-                // calls OpenStore on iOS needs to be configured with an id that
-                // exists in both catalogs.
-                var externalPurchaseEligible = await AppleExternalPurchaseManager.Instance.IsEligibleAsync();
-                if (!externalPurchaseEligible)
-                {
-                    Debug.Log("[ShoppingManager] Not eligible for external purchase — routing through native Apple IAP instead.");
-                    AppleNativeIAPManager.Instance.PurchaseProduct(productId);
-                    return;
-                }
+                if (outcome == PurchaseOutcome.Failed) m_Status.ShowMessage(k_FailedMessage);
+                if (outcome == PurchaseOutcome.PaymentPending) m_Status.ShowMessage(k_PendingMessage);
+                if (outcome != PurchaseOutcome.PlayPurchaseGranted || economy == null) return;
 
-                // Fetched (and each tap recorded) before /encode is called, not
-                // after — every token has to be tagged onto the FastSpring order
-                // at encode time so the order.completed webhook can later match
-                // this purchase back to whichever tap(s) started Apple's 7-day
-                // window. There's no other shared key between "player tapped
-                // Buy" and "FastSpring says the order completed." EU storefronts
-                // return two tokens (Acquisition + Services); Japan returns one
-                // (LinkOut) — see AppleExternalPurchaseManager for why.
-                var appleTokens = await AppleExternalPurchaseManager.Instance.GetExternalPurchaseTokens();
-                if (appleTokens.Length > 0)
-                {
-                    externalPurchaseTokens = new string[appleTokens.Length];
-                    externalPurchaseTokenTypes = new string[appleTokens.Length];
-
-                    // Shared across every token from this one purchase attempt —
-                    // EU's Acquisition+Services pair get recorded as two separate
-                    // rows a few milliseconds apart, so tapped_at alone can't tell
-                    // the backend "these two are the same purchase" apart from
-                    // "two unrelated taps that happened to land close together."
-                    // This id is what lets the reporting job pair them up instead
-                    // of reporting the same sale twice.
-                    var purchaseAttemptId = Guid.NewGuid().ToString();
-
-                    for (var i = 0; i < appleTokens.Length; i++)
-                    {
-                        externalPurchaseTokens[i] = appleTokens[i].Token;
-                        externalPurchaseTokenTypes[i] = appleTokens[i].TokenType;
-
-                        // Apple's 7-day commission window starts at this tap and
-                        // Apple never sees it, so it has to be recorded server-side
-                        // now — not after the purchase completes, and not skipped
-                        // if the backend call fails, since an unmatched purchase
-                        // later is worse than a purchase that opens the store a
-                        // beat slower.
-                        await RecordExternalPurchaseTapAsync(appleTokens[i].Token, appleTokens[i].TokenType, productId, purchaseAttemptId);
-                    }
-                }
-#endif
-
-                // On the Android steering path, googleExternalTransactionToken
-                // above already triggered Google's mandatory disclosure
-                // dialog and issued a single-use token — Google's own
-                // guidance is that token must never be cached or reused. A
-                // transient failure here used to burn both for nothing and
-                // silently abort the whole purchase with just a log line; a
-                // short retry means that only happens for a genuinely
-                // failing backend, not a one-off network blip.
-                var encodedPayloadResponse = await PrepareEncodedPayloadWithRetry(productId, googleExternalTransactionToken, externalPurchaseTokens, externalPurchaseTokenTypes);
-                if (encodedPayloadResponse is not { success: true })
-                {
-                    Debug.LogError("[ShoppingManager] Failed to prepare encoded payload. Aborting.");
-                    return;
-                }
-
-                var encodedPayload = UnityWebRequest.EscapeURL(encodedPayloadResponse.securePayload);
-                var encodedKey = UnityWebRequest.EscapeURL(encodedPayloadResponse.secureKey);
-
-                var fullUrl = $"{storeConfig.storeBaseUrl}?" +
-                    $"product={productId}&" +
-                    $"securePayload={encodedPayload}&" +
-                    $"secureKey={encodedKey}&" +
-                    $"returnUrl={storeConfig.returnUrl}";
-
-#if UNITY_ANDROID && !UNITY_EDITOR
-                // Still appended here too, alongside the /encode tag above —
-                // this is what lets WebCode/store.js read the token from its
-                // own incoming URL and carry it through to the return deep
-                // link (see its redirectBack()), which is how DeeplinkHandler
-                // gets it to trigger /reportTransaction at all. The /encode
-                // tag and this query param serve two different purposes:
-                // one lets the webhook record real order data against the
-                // token, the other is how the client finds out which token
-                // to ask the backend to report.
-                if (!string.IsNullOrEmpty(googleExternalTransactionToken))
-                {
-                    fullUrl += $"&externalTransactionToken={UnityWebRequest.EscapeURL(googleExternalTransactionToken)}";
-                }
-#endif
-                // Apple's tokens are not appended to the return URL — unlike Google's
-                // path, nothing on the return trip needs to read them back. Apple's
-                // tap was already recorded server-side above, the webhook matches it
-                // to the completed order by itself (tags on the order, not a URL
-                // round-trip), and reporting to Apple is a separate periodic job, not
-                // something the client triggers on return. See webhook.ts /
-                // server.ts's /reportExternalPurchases.
-
-                Debug.Log($"[ShoppingManager] Opening: {fullUrl}");
-
-                OpenShopProvider(fullUrl);
+                // The backend has already granted by the time the purchase returns;
+                // this just refreshes the balance and shows the same thank-you popup
+                // the web checkout's return does.
+                await economy.PollUntilBalanceChangesAsync(timeoutMs: k_BalancePollTimeoutMs);
+                var delta = economy.GetBalance() - balanceBefore;
+                if (delta > 0) economy.ShowThanksYouPopup(delta);
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[ShoppingManager] Failed to open store: {ex.Message}");
+                Debug.LogError($"[ShoppingManager] Purchase of \"{productId}\" failed: {ex.Message}");
+                m_Status.ShowMessage(k_FailedMessage);
             }
-        }
-
-        private void OpenShopProvider(string fullUrl)
-        {
-            IShopProvider shopProvider;
-#if UNITY_EDITOR
-            shopProvider = new WebController();
-#elif IOS_SIMULATOR
-            shopProvider = new SafariWebViewController();
-#elif IOS_DEVICE
-            shopProvider = new SafariWebViewController();
-#elif ANDROID_CHROMETABS
-            shopProvider = new ChromeCustomTabProvider();
-#elif ANDROID_WEBVIEW
-            shopProvider = new WebViewProvider();
-#elif ANDROID_EXTERNALCHROME
-            shopProvider = new WebController();
-#else
-            shopProvider = new WebController();
-#endif
-            shopProvider.OpenStore(fullUrl);
-        }
-
-        private async Task<EncodedPayloadResponse> PrepareEncodedPayloadWithRetry(string productId, string googleExternalTransactionToken, string[] externalPurchaseTokens = null, string[] externalPurchaseTokenTypes = null, int attempts = 3, int delayMs = 1000)
-        {
-            for (var i = 0; i < attempts; i++)
+            finally
             {
-                var response = await PrepareEncodedPayload(productId, googleExternalTransactionToken, externalPurchaseTokens, externalPurchaseTokenTypes);
-                if (response is { success: true })
-                    return response;
-
-                if (i < attempts - 1)
-                    await Task.Delay(delayMs);
-            }
-
-            return null;
-        }
-
-        private async Task<EncodedPayloadResponse> PrepareEncodedPayload(string productId, string googleExternalTransactionToken = null, string[] externalPurchaseTokens = null, string[] externalPurchaseTokenTypes = null)
-        {
-            var unityAccessToken = AuthManager.Instance.AccessToken;
-            if (string.IsNullOrEmpty(unityAccessToken))
-            {
-                Debug.LogError("[ShoppingManager] Unity access token is missing.");
-                return null;
-            }
-
-            // googleExternalTransactionToken is only non-null on the Android
-            // steering path; externalPurchaseTokens/Types are only non-null on
-            // the iOS steering path. /encode tags whichever is present onto the
-            // FastSpring order so the order.completed webhook can record real
-            // transaction data against the Google token (for /reportTransaction
-            // to use later) or match the order back to its Apple tap record(s).
-            // EU carries two Apple tokens (Acquisition + Services); Japan
-            // carries one (LinkOut).
-            var jsonBody = JsonUtility.ToJson(new ProductRequest
-            {
-                product = productId,
-                googleExternalTransactionToken = googleExternalTransactionToken,
-                externalPurchaseTokens = externalPurchaseTokens,
-                externalPurchaseTokenTypes = externalPurchaseTokenTypes
-            });
-
-            using var request = new UnityWebRequest(storeConfig.purchaseCreatorEndpoint, "POST");
-            var bodyRaw = Encoding.UTF8.GetBytes(jsonBody);
-            request.uploadHandler = new UploadHandlerRaw(bodyRaw);
-            request.downloadHandler = new DownloadHandlerBuffer();
-            request.SetRequestHeader("Content-Type", "application/json");
-            request.SetRequestHeader("Authorization", unityAccessToken);
-
-            var operation = request.SendWebRequest();
-            while (!operation.isDone)
-                await Task.Yield();
-
-            if (request.result != UnityWebRequest.Result.Success)
-            {
-                Debug.LogError($"[ShoppingManager] Encode request failed: {request.error}");
-                return null;
-            }
-
-            var responseJson = request.downloadHandler.text;
-
-            Debug.Log($"[ShoppingManager] Encode response: {responseJson}");
-
-            return JsonUtility.FromJson<EncodedPayloadResponse>(responseJson);
-        }
-
-        private async Task RecordExternalPurchaseTapAsync(string token, string tokenType, string productId, string purchaseAttemptId)
-        {
-            try
-            {
-                var unityAccessToken = AuthManager.Instance.AccessToken;
-                if (string.IsNullOrEmpty(unityAccessToken))
+                if (purchaseId == m_PurchaseId)
                 {
-                    Debug.LogWarning("[ShoppingManager] No Unity access token — skipping external purchase tap recording.");
-                    return;
+                    m_PurchaseInFlight = false;
+                    m_Status.HideWorking();
                 }
-
-                var jsonBody = JsonUtility.ToJson(new ExternalPurchaseTapRequest
-                {
-                    externalPurchaseToken = token,
-                    externalPurchaseTokenType = tokenType,
-                    productId = productId,
-                    purchaseAttemptId = purchaseAttemptId
-                });
-
-                using var request = new UnityWebRequest($"{StoreConfig.BackendBaseUrl}/recordExternalPurchaseTap", "POST");
-                var bodyRaw = Encoding.UTF8.GetBytes(jsonBody);
-                request.uploadHandler = new UploadHandlerRaw(bodyRaw);
-                request.downloadHandler = new DownloadHandlerBuffer();
-                request.SetRequestHeader("Content-Type", "application/json");
-                request.SetRequestHeader("Authorization", unityAccessToken);
-
-                var operation = request.SendWebRequest();
-                while (!operation.isDone)
-                    await Task.Yield();
-
-                if (request.result != UnityWebRequest.Result.Success)
-                    Debug.LogWarning($"[ShoppingManager] Failed to record external purchase tap: {request.error}");
-                else
-                    Debug.Log($"[ShoppingManager] External purchase tap recorded: {request.downloadHandler.text}");
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning($"[ShoppingManager] Error recording external purchase tap: {ex.Message}");
             }
         }
 
-        [Serializable]
-        private class ProductRequest
+        // The Play product that mirrors a FastSpring product. Listed explicitly
+        // where the Play ID couldn't simply be the FastSpring SKU with the hyphen
+        // swapped for an underscore: a Play product ID can't be reused once it
+        // has been created, so after coinpack_150 was deleted the replacement
+        // had to become coinpack_1_150. Anything not listed falls back to the
+        // underscore form (coinpack-200 -> coinpack_200).
+        private static readonly Dictionary<string, string> k_PlayProductIds = new()
         {
-            public string product;
-            public string googleExternalTransactionToken;
-            public string[] externalPurchaseTokens;
-            public string[] externalPurchaseTokenTypes;
-        }
+            { "coinpack-150", "coinpack_1_150" }
+        };
 
-        [Serializable]
-        private class EncodedPayloadResponse
-        {
-            public bool success;
-            public string securePayload;
-            public string secureKey;
-        }
-
-        [Serializable]
-        private class ExternalPurchaseTapRequest
-        {
-            public string externalPurchaseToken;
-            public string externalPurchaseTokenType;
-            public string purchaseAttemptId;
-            public string productId;
-        }
+        private static string PlayProductIdFor(string productId) =>
+            k_PlayProductIds.TryGetValue(productId, out var playId) ? playId : productId.Replace('-', '_');
     }
 }

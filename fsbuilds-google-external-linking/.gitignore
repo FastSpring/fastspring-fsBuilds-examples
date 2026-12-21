@@ -11,8 +11,6 @@ Unity-UGS/Unity/[Bb]uilds/
 Unity-UGS/Unity/[Ll]ogs/
 Unity-UGS/Unity/[Uu]ser[Ss]ettings/
 Unity-UGS/Unity/Assets/Resources/
-Unity-UGS/Unity/Assets/Scripts/Managers/*.md.meta
-Unity-UGS/Unity/Assets/Scripts/Managers/*.cs.meta
 Unity-UGS/Unity/Assets/Settings.meta
 Unity-UGS/Unity/Assets/Settings/
 Unity-UGS/Unity/FastSpringPOC_BurstDebugInformation_DoNotShip/
@@ -128,9 +126,8 @@ Unity-UGS/WebCode/certs/*.pem
 node_modules
 
 # Secrets and signing material (rotate anything that was ever committed)
-Unity-UGS/Backend/WebCode/certs/*.pem
-!Unity-UGS/Backend/WebCode/certs/publiccert.pem
+Unity-UGS/Backend/public/certs/*.pem
 Unity-UGS/Unity/AndroidKeystores/
 Unity-UGS/Unity/.utmp/
-# Compiled backend output (Railway runs `npm run build`)
+# Compiled backend output (the host runs `npm run build`)
 Unity-UGS/Backend/build/

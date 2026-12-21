@@ -1,321 +1,82 @@
-# FSBuilds: Google Play External Content Links Reporting with FastSpring
+# FSBuilds: Google Play Global Billing Programs with FastSpring
 
-This repo shows how to report FastSpring transactions back to Google Play's **External Content Links** program (the Android "steering" program), so an Android steering integration stays compliant. It's an **extension of an existing [Steer Safe](https://developer.fastspring.com/docs/fastspring-checkout-integration-with-steer-safe) integration**. See [What needs to already be in place](#what-needs-to-already-be-in-place) below.
+> fsBuilds is intended as a reference example, not an actively maintained SDK or library. This build and the accompanying documentation reflect the FastSpring and Google Play APIs as of the publish date and may not account for later changes to either platform. Check the linked documentation for current behavior before building on it.
 
-This project lives inside FastSpring's [fastspring-fsBuilds-examples](https://github.com/FastSpring/fastspring-fsBuilds-examples) repo, alongside other FSBuilds projects.
+This is a working reference implementation for selling in-game currency through a **FastSpring web checkout** while staying compliant with the Google Play programs that support it. It covers players in the United States, the United Kingdom, Australia, Japan and the European Economic Area (EEA). Players elsewhere keep the traditional in-app purchase flow.
 
-> **Note:** The reference vehicle is a POC Unity/UGS game, not an actively maintained SDK. This specific build does not cover raw Android/Kotlin. It reflects the FastSpring, Google Play, and Unity APIs as of its last update and may not account for later changes to any of the three. Check the linked documentation in [Related resources](#related-resources) for current behavior. 
-**Scope note:** the purpose of this build is to compliantly **report** transactions to Google — it's a US program specifically. Two things deliberately out of scope:
-- **External Content Links also covers linking to external *app downloads*** — although part of the External Content Links program, it is a different flow with its own enrollment and reporting steps and is not covered here.
-- **Google's separate External Offers, Alternative Payments, or Payment Choice programs**, External Content Links is a regional program specific to the US with its own APIs. The programs are not interchangeable.
+FastSpring makes this easy by powering your [web store](https://fastspring.com/docs/web-storefronts), running your [checkout](https://developer.fastspring.com/docs/add-checkout-to-your-site) and using [webhooks](https://developer.fastspring.com/reference/webhooks-overview) for compliant reporting to Google.
+
+The app created for these builds, EggBlast Arena, is a Unity game backed by Unity Gaming Services (UGS) for auth and the player economy, with an Express backend that grants currency and reports sales and refunds to Google.
+
+This project lives inside FastSpring's [fastspring-fsBuilds-examples](https://github.com/FastSpring/fastspring-fsBuilds-examples) repo, alongside other FSBuilds projects. Each build should be considered a standalone example demonstrating options for specific FastSpring integrations.
 
 ---
 
-## What needs to already be in place
+## Programs
 
-This repo assumes the FastSpring Steer Safe process is implemented. 
+Each program is unique and operates with requirements specific to the geographical area. Please refer to the individual guides, linked in the program column, for more specifics.
 
-- **A FastSpring store using Steer Safe**, This process is covered in FastSpring's [Steer Safe integration docs](https://developer.fastspring.com/docs/fastspring-checkout-integration-with-steer-safe). This includes an embedded FastSpring checkout and at least one product configured.
-- **Monetization wired through Unity** via that Steer Safe integration. The POC uses Unity, but you may use your engine of choice. It must generate and open a signed FastSpring checkout, grant the entitlement/currency on `order.completed`. Additionally, you must have a native web-store implementation. These elements are all assumed already working, not documented here.
-- **A published Android app already using Google Play Billing Library 8.2.1 or higher.**
+| Program | Where it applies | Player experience | Developer changes |
+|---|---|---|---|
+| [External Content Links](docs/programs/us-external-content-links.md) | United States and its territories | Unique buttons direct players to your web store, with or without Google Play in-app purchases alongside. | Enroll each app. Play Billing Library 8.2.1 or higher. Check eligibility, generate a token, show Google's information screen and launch your checkout. Report each sale from your server. |
+| [Alternative Billing](docs/programs/us-alternative-billing.md) | United States and its territories | Players pay with your checkout inside the app, in place of Google Play billing or beside it. | Enroll each app. Play Billing Library 6.2.1 or higher to replace Google Play billing, 5.2 or higher to sit beside it. Keep payment in the app. Report each sale from your server. Not implemented in this build. |
+| [Billing Choice](docs/programs/billing-choice-uk-au-jp.md) | United Kingdom, Australia, Japan | Google's choice screen shows your billing option next to Google Play billing. Your option links players out to your web store from the choice screen. Payment in the app is the alternative. | Enroll each app. Play Billing Library 9.1 or higher. Integrate the billing choice APIs and keep Google Play billing alongside. Report each sale from your server. |
+| [User Choice Billing](docs/programs/user-choice-billing-eea.md) | EEA: [30 countries](https://support.google.com/googleplay/android-developer/answer/12348241). A pilot: non-gaming apps can also enroll in Australia, Brazil, Indonesia, Japan, South Africa, the UK and the US. | Google's choice screen in the app: Google Play billing or your checkout, with payment in the app. | Enroll each app and pick countries. Play Billing Library 5.2 or higher. Keep payment in the app and Google Play billing alongside. Report each sale from your server. |
+| [Alternative Billing Only](docs/programs/alternative-billing-only-eea.md) | EEA | Google's information screen, then your checkout in the app, with no Google Play option beside it. | Enroll each app. Play Billing Library 6.2.1 or higher. Call for Google's information screen before each purchase and keep payment in the app. Report each sale from your server. |
+| [External Offers](docs/programs/external-offers-eea.md) | EEA | Players follow a link from the app to your web store, after Google's information screen. | Enroll each app. Play Billing Library 8.2.1 or higher. Check eligibility, generate a token and launch the link. Report each sale from your server. Not implemented in this build. |
+| No program | Everywhere else, and any player a program does not cover | Whatever your game does today. | None. Keep your game's existing purchase flow. |
 
-Because the app is already published on Play Billing, the required Google Play Developer API is largely set up. The one thing that may still need attention is **permissions** on the existing service account (see [Enrollment](#enrollment--setup), step 4).
+**Enrollment is outlined in each guide.** Typically, an app enrolls in one billing program besides Google's own in-app payments, with limited exceptions. In the US external content links and alternative billing can be used together if an app meets all the [qualifications](https://support.google.com/googleplay/android-developer/answer/16470497). In the EEA, external offers can be used with alternative billing only.
 
-> **Warning:** External Content Links is a *US-eligibility, per-user, per-enrollment* program. `IsBillingProgramAvailableAsync` returning `BillingUnavailable` for a given user is an expected, common outcome, not a bug. Test known ineligible paths.
+**Library versions.** The Play Billing Library versions in the table are each program's minimum. [Google's deprecation schedule](https://developer.android.com/google/play/billing/deprecation-faq) requires new apps and updates to use version 8 or later, so a program's older minimum is a floor, not a version you can ship.
+
+**Not covered here:** South Korea and India each have their own user choice billing program with unique APIs. As billing practices continue to be examined, we expect Google to release additional programs and update existing ones. FastSpring will continue to explore new rules as they're released, but Google's documentation will always be the source of truth.
+
+**Apple.** You will see Apple code in this repo, such as `apple.ts` in the backend and the `Apple*` scripts in the Unity project. It is not part of the Google programs these guides cover. Apple has its own programs and rules, and they are changing. We will update this repo as they do.
+
+For a comprehensive breakdown of fees, dates and requirements side by side, see the [global overview of requirements](docs/programs/global-overview.md).
 
 ---
 
 ## How it works
 
-This becomes part of the existing Steer Safe process. The base flow does not change, instead, two things are added to it:
+Each program has its own implementation, but a few basic steps hold true for all of them.
 
-```
-Initiate purchase
-  → check eligibility
-  → generate a single-use token
-  → show Google's disclosure
-  → tag the token onto the FastSpring order
-  → checkout                                    ← unchanged Steer Safe flow
-  → webhook grants currency AND reports to Google in parallel
-  → client confirms on return
-```
+1. At app launch, and again when a purchase is initiated, the app determines the player's eligibility for any programs you have successfully implemented.
+2. Google Play generates a unique token and passes it to the app. The token is what Google uses to [tie the sale to the program](https://developer.android.com/google/play/billing/outside-gpb-backend) when it is reported.
+3. Google displays an information screen when a purchase is initiated to inform the player that their transaction may happen outside of Google.
+4. The player enters the program flow, either through your web store with the token carried inside the URL, or by using alternative payment options rather than the native Google Pay option.
+5. After payment, FastSpring's `order.completed` webhook reaches your server. Your server grants the items as usual then reports the sale to Google.
 
-```mermaid
-sequenceDiagram
-    participant Player
-    participant Client as Unity Client
-    participant GPB as Google Play Billing
-    participant Backend
-    participant FS as FastSpring
+### Notes
 
-    Player->>Client: Tap Buy
-    Client->>GPB: Connect, check eligibility
-    GPB-->>Client: Eligible
-    Client->>GPB: Generate external transaction token
-    Client->>GPB: launchExternalLink (shows disclosure dialog)
-    Player->>GPB: Acknowledges dialog
-    Client->>Backend: POST /encode (product, token)
-    Backend-->>Client: Signed checkout URL (securePayload + secureKey)
-    Client->>FS: Opens checkout (Custom Tab / WebView / browser)
-    Player->>FS: Completes payment
-    FS-->>Player: Redirect to deep link (fastspring://shop-return)
-    FS->>Backend: Webhook: order.completed (signed, HMAC)
-    par Grant currency
-        Backend->>Backend: UGS Economy virtual purchase
-    and Report to Google
-        Backend->>GPB: POST externalTransactions (real order data)
-    end
-    Player->>Client: App resumes via deep link
-    Client->>Backend: (fallback) POST /reportTransaction
-    Client->>Client: Poll balance, show thank-you popup
-```
-
-**Currency granting and Google reporting are two independent obligations.** Entitlements arrive purely through the FastSpring webhook as part of the standard Steer Safe flow and isn't detailed further here. Google reporting is a compliance step the program requires. A reporting failure there never blocks or reverses the purchase.
-
-| Case | Result |
-|---|---|
-| Eligible | Google's disclosure dialog shown, single-use token generated, checkout opened with the token tagged onto the order, sale reported to Google after purchase. |
-| Not eligible (`BillingUnavailable`, not enrolled, wrong region) | No token, no dialog. Checkout opens normally via the existing Steer Safe flow. Currency is still granted. No Google report is attempted or owed. |
+- **Granting and records.** FastSpring's webhook tells your server which items to grant and triggers the report to Google. The report is a compliance step that is separate from the purchase. This step never blocks or reverses purchases, it takes place outside of the purchase itself. The FastSpring order is tagged with the token information before checkout, so the webhook handles everything after that - even if the app is closed.
+- **Reporting.** The webhook reports FastSpring's order ID as Google's `externalTransactionId` and the pre-tax amount from the country where the player paid.
+- **Refunds.** FastSpring [handles end-player billing and transaction inquiries](https://developer.fastspring.com/docs/support-and-resources) on your behalf, and refunds are issued in the FastSpring app or [through the API](https://developer.fastspring.com/docs/refund-an-order). When a refund is completed, FastSpring sends a `return.created` webhook reporting the refund to Google as full or partial. Revoking the purchased items is not part of this flow automatically, however, you can set up your server to revoke them.
+- **Disqualified Players.** A player can fall outside a program for various reasons. Most commonly, they are not in a country where a program is enrolled. In these cases, Google's [payments policy](https://support.google.com/googleplay/android-developer/answer/9858738) does not allow apps to lead players to a payment method other than Google Play's billing system. For these players, continue the purchase flow your game uses today. Typically, the native Google Play purchase flow.
 
 ---
 
-## Enrollment & setup
+## Before you start
 
-Verified as of 9/17/2026.
+Each guide opens with its own "Before you start" section. In general, these builds expect you to already have the following, so they can slot into your existing infrastructure.
 
-1. **Confirm eligibility** — see [Google's requirements](https://support.google.com/googleplay/android-developer/answer/16470497).
-2. **Complete Google's [external content links declaration form](https://support.google.com/googleplay/android-developer/contact/external_content_links).** Allow up to **7 days** for an initial response, and expect possible back-and-forth before it's fully approved.
-3. **Enroll the app in Play Console:** Settings → **External content links**.
-4. **Grant the Play Developer API the required permissions.** The service account with API access should already exist, but may need updating. In Play Console → **Users and permissions**, grant the service account:
-   - **View financial data, orders, and cancellation survey responses**
-   - **Manage orders and subscriptions**
-
-   Without both, calls to the `externaltransactions` endpoint below will fail even though the API access itself already works for everything else.
+- A Google Play developer account and an app on Google Play. See [Play Console](https://play.google.com/console/about/).
+- The Play Billing Library in your app. See [Integrate the Google Play Billing Library](https://developer.android.com/google/play/billing/integrate).
+- A FastSpring account with your products and a web store. See [Welcome to FastSpring](https://developer.fastspring.com/docs/welcome-to-fastspring).
+- A server that receives FastSpring webhooks and grants items to a player.
+- A Google Cloud service account with Play Developer API access, for reporting. See [Getting started with the Google Play Developer API](https://developers.google.com/android-publisher/getting_started).
 
 ---
 
-## Client implementation (Unity)
+## Using this repo
 
-Scoped to games built in Unity, via Unity IAP's `ExternalBillingProgramClient` (`UnityEngine.Purchasing.GoogleBilling.Models`). This is additive to an existing Play Billing integration; the surrounding checkout mechanics (secure payload, deep link return, balance polling) are the same Steer Safe mechanism you already have. These are the four updates to that flow in the order you'd make them. [`GoogleBillingManager.cs`](Unity-UGS/Unity/Assets/Scripts/Managers/GoogleBillingManager.cs) ([documentation](Unity-UGS/Unity/Assets/Scripts/Managers/GoogleBillingManager-documentation.md)) in this repo is the tested reference implementation.
+You can use this repo as a reference while you build into your own game and backend.
 
-**1. Create the client once and connect it once — reuse both for the app's lifetime.**
-
-```csharp
-using UnityEngine.Purchasing.GoogleBilling.Models;
-using UnityEngine.Purchasing.Models;
-
-private ExternalBillingProgramClient _billingClient;
-private bool _isConnected;
-
-void Awake()
-{
-    _billingClient = new ExternalBillingProgramClient();
-}
-
-void OnDestroy()
-{
-    _billingClient?.EndConnection();
-}
-
-private async Task<bool> EnsureConnectedAsync()
-{
-    if (_isConnected) return true;
-
-    var tcs = new TaskCompletionSource<bool>();
-    _billingClient.StartConnection(
-        onConnected: () => { _isConnected = true; tcs.TrySetResult(true); },
-        onDisconnected: (_) => { _isConnected = false; tcs.TrySetResult(false); }
-    );
-    return await tcs.Task;
-}
-```
-
-`StartConnection`/`EndConnection` are meant to be paired once per client lifetime — calling `StartConnection` again while a connection is already open is unsupported and can leak service bindings. Call `EnsureConnectedAsync()` at the start of a purchase attempt; it's a no-op after the first successful connect.
-
-**2. When the player taps "Buy," check eligibility first — every time.**
-
-```csharp
-var connected = await EnsureConnectedAsync();
-if (!connected) return; // fall back to your normal Play Billing purchase flow
-
-var availability = await _billingClient.IsBillingProgramAvailableAsync();
-if (availability != GoogleBillingResponseCode.Ok)
-{
-    // Not eligible, or a transient failure — see the response code table
-    // below. Either way, fall back to your normal Play Billing purchase
-    // flow for this purchase.
-    return;
-}
-```
-
-Eligibility isn't something to check on app load and cache for the session — a player's country/enrollment status can change between app launch and a purchase later that session. Call this at the start of every purchase attempt, immediately before step 3.
-
-**3. Once eligible, generate a fresh token.**
-
-```csharp
-var reportingDetails = await _billingClient.CreateBillingProgramReportingDetailsAsync();
-if (reportingDetails.responseCode != GoogleBillingResponseCode.Ok) return;
-
-var externalTransactionToken = reportingDetails.externalTransactionToken;
-// Send this to your backend now, tagged onto the order about to be
-// created (see Backend integration below) — don't hold onto it for a
-// later purchase.
-```
-
-**4. Show Google's disclosure, then open the checkout URL yourself.**
-
-```csharp
-var launchResponse = await _billingClient.LaunchExternalLink(
-    checkoutUrl,
-    LinkType.LINK_TO_DIGITAL_CONTENT_OFFER,
-    LaunchMode.CALLER_WILL_LAUNCH_LINK
-);
-
-if (launchResponse != GoogleBillingResponseCode.Ok) return;
-
-// Google's disclosure was shown and accepted — now open checkoutUrl
-// yourself through your existing Steer Safe checkout provider.
-```
-
-`CALLER_WILL_LAUNCH_LINK` means Play shows the disclosure and hands control back to your app, which opens the URL. 
-
-**Handle every response code this flow can return:**
-
-| Code | Meaning |
-|---|---|
-| `GoogleBillingResponseCode.BillingUnavailable` | Not eligible (wrong country) or not enrolled — check enrollment status in Play Console before assuming it's a bug. |
-| `GoogleBillingResponseCode.FeatureNotSupported` | Not supported on this device. |
-| `GoogleBillingResponseCode.UserCanceled` | Player backed out — don't retry automatically. |
-| `GoogleBillingResponseCode.DeveloperError` | Something's wrong with the request — check the debug message. |
-| `GoogleBillingResponseCode.NetworkError` / `ServiceDisconnected` / `ServiceUnavailable` | Transient — retry with normal backoff. |
-| `GoogleBillingResponseCode.FatalError` | Unity IAP's name for Google's generic internal error code (raw Android calls this `ERROR`) — don't proceed, retry the whole flow on the next attempt. |
-
-**Test with license tester accounts** — Google won't invoice transactions those accounts initiate.
-
-**Reporting Compliance:** the reporting-relevant deep-link handling is threading the token back. The token is tagged onto the FastSpring order at `/encode` time (so the webhook can report immediately) *and* appended to the checkout URL, so the client can ask the backend to confirm/retry reporting (`/reportTransaction`) if the webhook hasn't landed yet. That's the only Google-specific addition to your existing return-deep-link handling; everything else about the return trip (re-authenticating, showing a thank-you popup, polling the balance) is standard Steer Safe and isn't detailed further here.
-
-Source: [Play Billing — external content links integration guide](https://developer.android.com/google/play/billing/externalcontentlinks/integration) 
-
----
-
-## Backend integration
-
-Use a load bearing backend to hold real order data between the webhook firing and the report going out, since a request can arrive before its webhook does or vice versa. For the backend, there are four steps, in order:
-
-**1. Tag the token onto the FastSpring order at checkout.**
-
-Wherever your existing `/encode` payload is built, add the token from client step 3 as an order tag:
-
-```ts
-// Existing /encode handler — add googleExternalTransactionToken to tags
-const payload = {
-  items: [{ product: productId }],
-  tags: {
-    playerId,
-    googleExternalTransactionToken: externalTransactionToken // from the client
-  }
-};
-```
-
-FastSpring echoes tags back on the `order.completed` webhook — this is the only thing that connects "player tapped Buy" to "FastSpring says the order completed" later.
-
-**2. In your `order.completed` webhook handler, build and send the report.**
-
-Add this alongside wherever the webhook already grants the entitlement, not in place of it. The two run independently — a reporting failure must never block or delay the actual purchase grant.
-
-```ts
-async function reportToGoogle(externalTransactionToken: string, order: FastSpringOrderCompletedEvent) {
-  const accessToken = await getGoogleAccessToken(); // step 3, below
-  const externalTransactionId = order.id; // FastSpring's own order id — see gotchas below
-
-  const response = await fetch(
-    `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE_NAME}/externalTransactions` +
-    `?externalTransactionId=${encodeURIComponent(externalTransactionId)}`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        // priceMicros is millionths of the currency unit — $4.99 -> "4990000"
-        originalPreTaxAmount: { priceMicros: toPriceMicros(order.subtotal), currency: order.currency },
-        originalTaxAmount: { priceMicros: toPriceMicros(order.tax), currency: order.currency },
-        transactionTime: new Date(order.changed).toISOString(),
-        oneTimeTransaction: { externalTransactionToken },
-        userTaxAddress: { regionCode: 'US' }, // this program is US-only — nothing to derive per-order
-        externalContentLinkDetails: { linkType: 'LINK_TO_DIGITAL_CONTENT_OFFER' } // this program specifically, not externalOfferDetails
-      })
-    }
-  );
-
-  if (!response.ok) {
-    // Log it and leave unreported — a webhook redelivery or a scheduled
-    // sweep gets another shot at it. Don't throw and fail the whole
-    // webhook handler over a Google-side rejection.
-    console.error('[reportToGoogle] rejected:', response.status, await response.text());
-    return;
-  }
-
-  await markReported(externalTransactionToken); // step 4, below
-}
-
-function toPriceMicros(amount: number): string {
-  return String(Math.round(amount * 1_000_000));
-}
-```
-
-**3. Get an access token for the service account permissioned in Enrollment step 4.**
-
-```ts
-import { google } from 'googleapis';
-
-// Module-level, not constructed per call — google-auth-library caches and
-// refreshes the resolved access token internally once this has been used.
-const auth = new google.auth.GoogleAuth({
-  credentials: JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON),
-  scopes: ['https://www.googleapis.com/auth/androidpublisher']
-});
-
-async function getGoogleAccessToken(): Promise<string> {
-  const client = await auth.getClient();
-  const { token } = await client.getAccessToken();
-  if (!token) {
-    throw new Error('Failed to obtain Google access token');
-  }
-  return token;
-}
-```
-
-**4. Track what's already been reported, and check it before step 2 runs.**
-
-```ts
-// { token TEXT PRIMARY KEY, reported_at TIMESTAMPTZ }
-async function alreadyReported(token: string): Promise<boolean> {
-  const row = await db.get('SELECT reported_at FROM google_reports WHERE token = $1', [token]);
-  return !!row?.reported_at;
-}
-
-async function markReported(token: string) {
-  await db.query('UPDATE google_reports SET reported_at = now() WHERE token = $1', [token]);
-}
-
-// Wherever the webhook currently grants the entitlement, add:
-if (!(await alreadyReported(externalTransactionToken))) {
-  await reportToGoogle(externalTransactionToken, order);
-}
-```
-
-This table is what makes redelivery safe — check it first, and skip straight past an order that's already been reported instead of calling Google again.
-
-**Gotchas that don't fit neatly into a step above:**
-- **Use FastSpring's own order id as `externalTransactionId`**, not a freshly generated one per attempt — Google treats it as the idempotency key for this call specifically, on top of the `alreadyReported` check in step 4. Two layers of idempotency, not redundant: step 4 stops a second call from happening at all; a stable `externalTransactionId` stops Google-side duplication even if a second call somehow does happen.
-- **Renewals/recurring charges don't carry a token at all** — send a fresh `externalTransactionId` per charge plus `initialExternalTransactionId` referencing the very first transaction in the series. Not applicable to a one-time digital-item purchase; this repo only ever sends `oneTimeTransaction`.
-- **Google rejects the call outright** for a user/region not eligible under the program — this isn't only a client-side gate, the backend enforces it too, so a report can fail even after the client-side eligibility check passed if something changed in between.
-- **Rate limits are per Google's standard API quotas** (the `ExternalTransactions` group is its own quota bucket) — not a concern at this integration's scale; check the [Google Play Developer API quotas page](https://developers.google.com/android-publisher/quotas) for current numbers if this ever needs to report in bulk.
-- **Refunds** go through a separate endpoint, `externaltransactions.refundexternaltransaction`, referenced by the original `externalTransactionId`
-
-Source: [Play Billing — integrating your backend outside GPB](https://developer.android.com/google/play/billing/outside-gpb-backend)
+- Start with the guide for the program you want to use. It lists what Google requires and shows the flow for that program.
+- Compare the snippets in the guide with your own code. Each snippet marks the lines you are expected to change.
+- For a fuller picture, read how the example build wires a program end to end: the purchase flows in `Unity-UGS/Unity/Assets/Scripts/Managers/Billing/` and the webhook handler in `Unity-UGS/Backend/app/handler/webhook.ts`.
+- Take only the pieces that fit your stack. Your backend, store and player identity will differ from the example's.
 
 ---
 
@@ -323,74 +84,110 @@ Source: [Play Billing — integrating your backend outside GPB](https://develope
 
 ```
 .
-├── Unity-UGS/                  The reference build: Unity game + Node backend + web checkout page
+├── Unity-UGS/                  The main build: Unity game + Node backend + web checkout page
 │   ├── Unity/                  Unity 6000.0.59f2 project (EggBlast Arena)
-│   ├── Backend/                Express/TypeScript server deployed to Railway (also serves WebCode/)
-│   └── ...
-└── .github/workflows/          Manual "Generate Build" workflow for Unity targets
+│   └── Backend/                Express/TypeScript server (static files in public/)
+│       ├── server.ts           All HTTP routes
+│       ├── app/handler/        encode, webhook, linkFollowed and storeLink handlers (reused by server.ts)
+│       ├── app/utils/          UGS auth/economy helpers, FastSpring payload encryption, Google reporting, Postgres
+│       ├── ugs/                Cloud Code script deployed to UGS (VirtualPurchase.js)
+│       └── public/             The checkout page, served by the backend from the same origin
+├── docs/                       The program guides (docs/programs) and notes
+└── .github/workflows/          Manual "Generate Build" workflow
 ```
 
-The backend also exposes a handful of gameplay-economy routes (`/spend`, `/earn`, `/earnEggs`, `/checkLevelUp`) and a separate native-purchase-validation route (`/validateGooglePurchase`) that aren't part of the Google reporting flow described above
+Per-folder READMEs go deeper:
+[Unity-UGS](Unity-UGS/README.md) ·
+[Unity client](Unity-UGS/Unity/README.md) ·
+[Backend](Unity-UGS/Backend/README.md) ·
+[Checkout page](Unity-UGS/Backend/public/README.md)
 
 ---
 
-## Environment variables
+## Components of the example build
 
-Set these in your secure backend, or a local `.env` (the Google-reporting-relevant ones):
+Each program has its own requirements. Review the guide for the program you want to use before reading the components below.
 
-| Variable | Purpose |
+### Unity client (`Unity-UGS/Unity`)
+
+Unity **6000.0.59f2**, Unity IAP **5.4.3**, UGS Authentication **3.6.1**, UGS Economy **3.5.3**, Google Play Billing Library **9.1.0**.
+
+| Script | Role |
 |---|---|
-| `GOOGLE_SERVICE_ACCOUNT_JSON` | Full JSON of a Google Cloud service account with Play Developer API access, permissioned per [Enrollment](#enrollment--setup) step 4 |
-| `DATABASE_URL` | Postgres connection string — stores real FastSpring order data for Google reporting, plus replay-protection state (see [Security](#security)) |
-| `FASTSPRING_WEBHOOK_SECRET` | The HMAC SHA256 secret set on the FastSpring webhook. `/webhook` verifies `X-FS-Signature` against this and **fails closed** — every delivery is rejected with 500 until this is set to match |
+| `Managers/ShoppingManager.cs` | The Buy buttons' entry point. Picks a purchase flow from the player's Google Play country and runs it. |
+| `Managers/StoreRegion.cs` | Maps the player's Google Play country to a program, in one editable list per program. |
+| `Managers/GoogleBillingManager.cs` | Owns one purchase flow per way of buying: native Google Play, user choice billing, billing choice, external content links and alternative billing only. The flows live in `Managers/Billing/`; see its [documentation](Unity-UGS/Unity/Assets/Scripts/Managers/GoogleBillingManager-documentation.md). |
 
-The base Steer Safe integration needs its own set (UGS project/service account, FastSpring RSA private key, etc.) — see [Unity-UGS/Backend](Unity-UGS/Backend/README.md) for the full list.
+### Backend (`Unity-UGS/Backend`)
 
-```bash
-cd Unity-UGS/Backend && npm install && npm run build && npm start
-```
+In this build, the backend is an Express 5 and TypeScript server. Your own backend will differ. The routes below show the responsibilities a backend takes on for these programs.
 
----
+| Route | What it does |
+|---|---|
+| `POST /encode` | Validates the player and encrypts the items and tags (the player and the Google token) into a FastSpring secure payload. For external content links it also records the click that starts the player's 24-hour window. |
+| `POST /linkFollowed` | Billing Choice only: records that the player picked the FastSpring option on Google's choice screen, which starts the 24-hour window for later purchases by that player. |
+| `POST /webhook` | Verifies FastSpring's signature, then handles `order.completed` and `return.created`. Grants currency and reports the sale or refund to Google. An order with no Google token of its own is reported under the player's most recent external content links click from the previous 24 hours, if there is one. |
+| `POST /validateGooglePurchase` | Verifies a native Google Play billing purchase directly against Google and grants currency. Independent of the other programs. |
 
-## Building
+Validate purchases on the server. In this build the grant goes through a UGS Economy virtual purchase, which Unity validates against a definition configured in the UGS dashboard, so the amount is never trusted from the client.
 
-`Editor/BuildScript.cs` sets the scripting define for a variant and builds; the define chooses which store-opening provider is used. Building via the Unity Editor's normal Build Settings window instead (rather than one of `BuildScript.cs`'s `-executeMethod` entry points) sets none of these defines, so the Google steering path is silently skipped, not broken — always build through `BuildScript.cs` (or the CI workflow) if you want to test steering. See [Unity-UGS/Unity](Unity-UGS/Unity/README.md) for the full target list.
+### Server configuration
+
+Every program needs the same few things on the server, whatever the backend:
+
+- **FastSpring webhook secret.** Verify the signature on every webhook before acting on it.
+- **FastSpring secure payload key.** Sign the checkout payload so price and product cannot be tampered with.
+- **Google service account with Play Developer API access.** Report sales and refunds to Google.
 
 ---
 
 ## Testing
 
-Use FastSpring's sandbox test card for purchases (**`4242 4242 4242 4242`**, any future expiry; the CVV is unique to your account, found in the FastSpring dashboard).
+This repo does not include a test plan, and these programs have no check that tells you an implementation is ready. Create your own testing process.
 
-Three scenarios worth walking through:
-- **The eligible path** (Android, US-eligible test account) — confirms the disclosure dialog, token generation, and the post-purchase Google report all fire.
-- **The ineligible path** (not enrolled, wrong region, or iOS) — confirms the purchase still completes and grants currency with no Google reporting attempted.
-- **Webhook redelivery** — confirms no double-grant, no double-report.
-
-In the Unity Editor, press **D** while `GameplayScene`/`MainScene` is running to simulate the return deep link without a real device or checkout.
-
-Backend: `npx tsc --noEmit` from `Unity-UGS/Backend` type-checks the whole server with no build step. There's no automated test suite for either the backend or the Unity client — verification so far has been manual, against a live sandbox order.
+- Most game teams already have a process for testing billing in other countries. Programs apply by country, so test each program in a country it covers and in one it does not.
+- If your team has not used it, [Play Billing Lab](https://developer.android.com/google/play/billing/test) is Google's app for testing billing integrations.
 
 ---
 
 ## Security
 
-Points specific to the Google reporting layer:
+Secure the webhook endpoint and the checkout payload before going live. FastSpring's documentation covers both: [Message security](https://developer.fastspring.com/reference/message-security) for webhooks and [Secure payloads](https://developer.fastspring.com/reference/pass-a-secure-request) for the checkout.
 
-- **Generate the Google token fresh every time, never cache** — Google's own guidance, and this repo follows it (see client step 3 above).
-- **Keep the Google service account key server-side only** — `GOOGLE_SERVICE_ACCOUNT_JSON` is only ever read by the backend, never shipped in client code.
-- **Don't let reporting block or delay the actual purchase grant** — the webhook runs currency-granting and Google reporting independently (see [How it works](#how-it-works)).
-- **Webhook signature verification.** `/webhook` verifies FastSpring's `X-FS-Signature` (HMAC-SHA256, constant-time comparison) against `FASTSPRING_WEBHOOK_SECRET` and fails closed if unconfigured — without this, anyone who could reach the endpoint could forge an `order.completed` body and mint currency for free. See FastSpring's [webhook security guidance](https://developer.fastspring.com/reference/webhooks-overview).
-- **Replay protection.** A redelivered webhook won't re-grant currency or re-report an already-reported order to Google — both keyed by FastSpring's own identifiers, using a claim/grant/fail state machine so a genuinely failed attempt can still be retried.
-
+Do not use anything from this repo's earlier commits. Treat any keys or credentials in that history as exposed. Generate your own keys and credentials.
 
 ---
 
 ## Related resources
 
-- [Unity/UGS and FastSpring checkout integration with Steer Safe™](https://developer.fastspring.com/docs/fastspring-checkout-integration-with-steer-safe) — **start here** for the base integration this repo extends
-- [FastSpring Webhooks Overview](https://developer.fastspring.com/reference/webhooks-overview)
-- [FastSpring Secure Payloads](https://developer.fastspring.com/reference/pass-a-secure-request)
-- [Google Play External Content Links — program overview](https://developer.android.com/google/play/billing/externalcontentlinks)
-- [Google Play External Content Links — integration guidance](https://developer.android.com/google/play/billing/externalcontentlinks/integration)
-- [Google Play External Content Links — enrollment](https://support.google.com/googleplay/android-developer/answer/16470497)
+**Program guides in this repo**
+
+- [Global overview of requirements](docs/programs/global-overview.md)
+- [External Content Links (US)](docs/programs/us-external-content-links.md)
+- [Alternative Billing (US)](docs/programs/us-alternative-billing.md)
+- [Billing Choice (UK, Australia and Japan)](docs/programs/billing-choice-uk-au-jp.md)
+- [User Choice Billing (EEA)](docs/programs/user-choice-billing-eea.md)
+- [Alternative Billing Only (EEA)](docs/programs/alternative-billing-only-eea.md)
+- [External Offers (EEA)](docs/programs/external-offers-eea.md)
+
+**FastSpring**
+
+- [Secure Payloads](https://developer.fastspring.com/reference/pass-a-secure-request)
+- [Webhooks overview](https://developer.fastspring.com/reference/webhooks-overview)
+- [Message security](https://developer.fastspring.com/reference/message-security)
+- [Support and resources](https://developer.fastspring.com/docs/support-and-resources)
+- [Refund an order](https://developer.fastspring.com/docs/refund-an-order)
+- [Unity/UGS and FastSpring checkout integration with Steer Safe™](https://developer.fastspring.com/docs/fastspring-checkout-integration-with-steer-safe)
+
+**Google**
+
+- [Payments policy](https://support.google.com/googleplay/android-developer/answer/9858738) and its [FAQ](https://support.google.com/googleplay/android-developer/answer/10281818)
+- [External Content Links](https://developer.android.com/google/play/billing/externalcontentlinks)
+- [Billing Choice](https://developer.android.com/google/play/billing/billingchoice)
+- [Alternative billing APIs](https://developer.android.com/google/play/billing/alternative)
+- [Backend integration for reporting outside Google Play billing](https://developer.android.com/google/play/billing/outside-gpb-backend)
+- [Understanding Google Play's lower service fees](https://support.google.com/googleplay/android-developer/answer/16954621)
+
+**Unity**
+
+- [Unity Gaming Services Economy: Virtual Purchases](https://docs.unity.com/ugs/manual/economy/manual/add-virtual-purchase)

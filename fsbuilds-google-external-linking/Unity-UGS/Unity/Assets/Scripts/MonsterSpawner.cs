@@ -13,6 +13,8 @@ public class MonsterSpawner : MonoBehaviour
 
     public void StartSpawning()
     {
+        // Never leave a previous spawn loop running beside the new one.
+        StopAllCoroutines();
         _currentMonsters = 0;
         StartCoroutine(SpawnRoutine());
     }
@@ -36,6 +38,12 @@ public class MonsterSpawner : MonoBehaviour
 
     private void SpawnMonster()
     {
+        if (monsterTypes == null || monsterTypes.Count == 0)
+        {
+            Debug.LogWarning("[MonsterSpawner] No monster types are configured, nothing to spawn.");
+            return;
+        }
+
         var cam = Camera.main;
         var spawnPos = cam.ViewportToWorldPoint(new Vector3(
             Random.Range(0.1f, 0.9f),
